@@ -1,0 +1,36 @@
+# Runtime data, databases & logs
+data/
+reports/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pid
+
+# Secrets & environment config
+.env
+.env.*
+!.env.example
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
