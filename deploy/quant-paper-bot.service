@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=__PROJECT_DIR__
 Environment=PYTHONPATH=src
-ExecStart=__PYTHON_BIN__ -m quantbot daemon --poll-seconds 300
+ExecStart=__PYTHON_BIN__ -m quantbot arena-daemon --poll-seconds 300
 Restart=always
 RestartSec=30
 Nice=10

@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -538,6 +539,187 @@ def _read_paper_db(db_path: Path, config: StrategyConfig) -> dict[str, Any]:
             conn.close()
 
 
+def _serialize_strategy_profile(sid: str, profile: Any) -> dict[str, Any]:
+    if is_dataclass(profile):
+        data = asdict(profile)
+    elif isinstance(profile, dict):
+        data = dict(profile)
+    else:
+        data = {
+            "strategy_id": getattr(profile, "strategy_id", sid),
+            "name": getattr(profile, "name", sid),
+            "short_name": getattr(profile, "short_name", sid),
+            "badge": getattr(profile, "badge", ""),
+            "description": getattr(profile, "description", ""),
+            "top_k": getattr(profile, "top_k", 8),
+            "rebalance_days": getattr(profile, "rebalance_days", 21),
+            "stop_loss_pct": getattr(profile, "stop_loss_pct", 0.25),
+            "use_stop_loss": getattr(profile, "use_stop_loss", True),
+            "use_learner": getattr(profile, "use_learner", False),
+            "color": getattr(profile, "color", "#38bdf8"),
+        }
+    data.setdefault("strategy_id", sid)
+    return data
+
+
+def _read_arena_data(config: StrategyConfig) -> dict[str, Any]:
+    """Read-only aggregator for multi-strategy Quant Arena backtest JSON and SQLite DBs."""
+    try:
+        from quantbot.strategies import STRATEGY_PROFILES, strategy_db_path
+    except ImportError:
+        STRATEGY_PROFILES = {}
+        strategy_db_path = None
+
+    arena_path = config.reports_dir / "arena_metrics.json"
+    raw: dict[str, Any] = {}
+    metrics_loaded = False
+    if arena_path.is_file():
+        try:
+            parsed = json.loads(arena_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw = parsed
+                metrics_loaded = True
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+
+    raw_curves = raw.get("curves", {}) if isinstance(raw.get("curves"), dict) else {}
+    downsampled_curves: dict[str, Any] = {}
+    shared_dates = raw_curves.get("dates") if isinstance(raw_curves.get("dates"), list) else None
+    for k, v in raw_curves.items():
+        if k == "dates":
+            continue
+        if isinstance(v, dict):
+            downsampled_curves[str(k)] = _downsample_curve(v, max_points=MAX_CURVE_POINTS)
+        elif isinstance(v, list) and shared_dates:
+            downsampled_curves[str(k)] = _downsample_curve(
+                {"dates": shared_dates, "equity": v, "drawdown": []},
+                max_points=MAX_CURVE_POINTS,
+            )
+
+    raw_metrics = raw.get("metrics") or raw.get("strategies") or {}
+    if not isinstance(raw_metrics, dict):
+        raw_metrics = {}
+
+    raw_profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+    profiles_source: dict[str, Any] = dict(STRATEGY_PROFILES) if STRATEGY_PROFILES else {}
+    for sid, prof in raw_profiles.items():
+        if str(sid) not in profiles_source:
+            profiles_source[str(sid)] = prof
+    for sid in raw_metrics:
+        sid_str = str(sid)
+        if sid_str not in profiles_source and sid_str not in (
+            "benchmark_sp500",
+            "sp500",
+            "benchmark",
+            "hurdle_10pct",
+            "hurdle",
+        ):
+            profiles_source[sid_str] = {"strategy_id": sid_str, "name": raw_metrics[sid].get("name", sid_str)}
+    serialized_profiles: dict[str, dict[str, Any]] = {
+        str(sid): _serialize_strategy_profile(str(sid), prof)
+        for sid, prof in profiles_source.items()
+    }
+
+    initial_capital = _safe_float(raw.get("initial_capital"), float(config.initial_capital))
+    leaderboard: list[dict[str, Any]] = []
+    any_db_exists = False
+
+    for sid, prof_dict in serialized_profiles.items():
+        db_path = (
+            strategy_db_path(config, sid)
+            if strategy_db_path is not None
+            else (config.data_dir / f"paper_{sid}.db")
+        )
+        paper = _read_paper_db(db_path, config)
+        if paper["paper_db_exists"]:
+            any_db_exists = True
+        acct = paper["account"]
+        bt = raw_metrics.get(sid) if isinstance(raw_metrics.get(sid), dict) else {}
+        ann_raw = bt.get("annual_returns") if isinstance(bt.get("annual_returns"), dict) else {}
+        ann = {str(yr): round(_safe_float(val), 6) for yr, val in ann_raw.items()}
+
+        leaderboard.append(
+            {
+                **prof_dict,
+                "paper_db_exists": bool(paper["paper_db_exists"]),
+                "account": acct,
+                "equity": acct["equity"],
+                "cash": acct["cash"],
+                "paper_return_pct": acct["paper_return_pct"],
+                "gross_exposure": acct["gross_exposure"],
+                "drawdown_pct": acct["drawdown_pct"],
+                "positions_count": acct["positions_count"],
+                "last_rebalance_date": acct["last_rebalance_date"],
+                "updated_at": acct["updated_at"],
+                "cagr": bt.get("cagr"),
+                "total_return": bt.get("total_return"),
+                "ann_vol": bt.get("ann_vol"),
+                "sharpe": bt.get("sharpe"),
+                "sortino": bt.get("sortino"),
+                "max_drawdown": bt.get("max_drawdown"),
+                "calmar": bt.get("calmar"),
+                "win_rate": bt.get("win_rate"),
+                "total_trades": bt.get("total_trades"),
+                "ret_2022": ann.get("2022"),
+                "ret_2024": ann.get("2024"),
+                "annual_returns": ann,
+                "positions": paper["positions"],
+                "recent_fills": paper["fills"],
+            }
+        )
+
+    return {
+        "arena_exists": bool(metrics_loaded or any_db_exists),
+        "generated_at": raw.get("generated_at"),
+        "initial_capital": round(initial_capital, 2),
+        "profiles": serialized_profiles,
+        "leaderboard": leaderboard,
+        "metrics": raw_metrics,
+        "walk_forward": raw.get("walk_forward", {}) if isinstance(raw.get("walk_forward"), dict) else {},
+        "stress_20bps": raw.get("stress_20bps", {}) if isinstance(raw.get("stress_20bps"), dict) else {},
+        "curves": downsampled_curves,
+    }
+
+
+def _read_quant_intel(config: StrategyConfig) -> dict[str, Any]:
+    """Read-only loader for reports/quant_intel.json with safe fallback."""
+    empty_intel: dict[str, Any] = {
+        "exists": False,
+        "macro": None,
+        "symbols": {},
+        "radar_order": [],
+    }
+    intel_path = config.reports_dir / "quant_intel.json"
+    if not intel_path.is_file():
+        return empty_intel
+    try:
+        raw = json.loads(intel_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return empty_intel
+    if not isinstance(raw, dict):
+        return empty_intel
+
+    symbols = raw.get("symbols")
+    if not isinstance(symbols, dict):
+        symbols = {}
+    raw_order = raw.get("radar_order")
+    if isinstance(raw_order, list):
+        radar_order = [str(s) for s in raw_order if str(s) in symbols]
+        for sym in symbols:
+            if sym not in radar_order:
+                radar_order.append(sym)
+    else:
+        radar_order = list(symbols.keys())
+
+    return {
+        "exists": True,
+        "generated_at": raw.get("generated_at"),
+        "macro": raw.get("macro") if isinstance(raw.get("macro"), dict) else None,
+        "symbols": symbols,
+        "radar_order": radar_order,
+    }
+
+
 def build_overview_payload(config: StrategyConfig, start_monotonic: float) -> dict[str, Any]:
     """Assemble full read-only dashboard JSON payload from SQLite, backtest JSON, and host telemetry."""
     paper = _read_paper_db(config.paper_db_path, config)
@@ -620,6 +802,8 @@ def build_overview_payload(config: StrategyConfig, start_monotonic: float) -> di
         "heartbeats": paper["heartbeats"],
         "equity_history": paper["equity_history"],
         "backtest": backtest,
+        "arena": _read_arena_data(config),
+        "intel": _read_quant_intel(config),
         "learning": learning_payload,
         "market": {
             "nyse_open": is_market_open(),
@@ -868,6 +1052,107 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid rgba(239,68,68,0.45);
       color: #fca5a5;
     }
+    .arena-name { display: inline-flex; align-items: center; gap: 8px; }
+    .arena-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .arena-badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.70rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .arena-toggles { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 8px 0; }
+    .arena-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 0.78rem;
+      cursor: pointer;
+      user-select: none;
+    }
+    .arena-toggle input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+    .arena-swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+    .arena-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px 0; }
+    .arena-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-size: 0.80rem;
+      color: var(--muted);
+    }
+    .intel-select {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
+    .intel-macro-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 9px;
+      margin-bottom: 10px;
+    }
+    .intel-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 13px;
+    }
+    .intel-box h3 {
+      margin: 0 0 8px 0;
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+    }
+    .intel-num-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .intel-kv {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.80rem;
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(37, 51, 79, 0.45);
+    }
+    .intel-kv:last-child { border-bottom: none; }
+    .intel-kv .k { color: var(--muted); }
+    .intel-kv .v { font-family: var(--mono); font-weight: 600; text-align: right; }
+    .intel-summary {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 0.82rem;
+      color: var(--text);
+      margin-bottom: 12px;
+    }
+    .intel-row-click { cursor: pointer; }
+    .intel-row-click:hover { background: rgba(56, 189, 248, 0.08); }
+    .intel-row-active { background: rgba(56, 189, 248, 0.14); }
   </style>
 </head>
 <body>
@@ -916,6 +1201,97 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="kpi"><div class="kpi-label">CAGR Backtest Base</div><div class="kpi-val" id="kpi-bt-cagr">—</div><div class="kpi-sub" id="kpi-bt-comp">vs S&amp;P 500 — · Obj 10%</div></div>
       <div class="kpi"><div class="kpi-label">Sharpe (Base)</div><div class="kpi-val" id="kpi-bt-sharpe">—</div><div class="kpi-sub" id="kpi-bt-calmar">—</div></div>
       <div class="kpi"><div class="kpi-label">Max Drawdown (Base)</div><div class="kpi-val" id="kpi-bt-mdd">—</div><div class="kpi-sub" id="kpi-bt-win">—</div></div>
+    </section>
+
+    <section class="card" id="arena-section">
+      <div class="card-head">
+        <h2 class="card-title" id="arena-title">Quant Arena — 6 Estrategias Compitiendo ($3,000 c/u · 0% ETFs)</h2>
+        <span class="subline" id="arena-status">Sin datos arena todavía</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Estrategia</th><th class="num">Equity Paper $</th><th class="num">PnL Paper %</th>
+              <th class="num">Pos.</th><th class="num">CAGR 10a</th><th class="num">Sharpe</th>
+              <th class="num">MaxDD</th><th class="num">Calmar</th><th class="num">2022</th>
+              <th class="num">2024</th><th class="num">Trades</th>
+            </tr>
+          </thead>
+          <tbody id="tbl-arena-leaderboard"></tbody>
+        </table>
+      </div>
+      <div class="arena-toggles" id="arena-toggles"></div>
+      <div id="arena-chart"></div>
+      <div class="arena-tabs" id="arena-tabs"></div>
+      <div class="arena-meta" id="arena-inspector-meta">Selecciona una estrategia para inspeccionar su cartera paper</div>
+      <div class="two-col">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticker</th><th>Sector</th><th class="num">Qty</th>
+                <th class="num">Valor $</th><th class="num">Peso %</th><th class="num">PnL $</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-arena-positions"></tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Fecha</th><th>Ticker</th><th>Lado</th><th class="num">Qty</th>
+                <th class="num">Precio</th><th class="num">Fee</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-arena-fills"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="intel-section">
+      <div class="card-head">
+        <h2 class="card-title">Inteligencia Quant: Macroeconomía, Gammas (GEX), Orderflow y Pivotes</h2>
+        <div class="controls">
+          <span class="subline" id="intel-updated">Sin snapshot quant_intel.json todavía</span>
+          <select id="intel-symbol-select" class="intel-select" aria-label="Seleccionar acción">
+            <option value="">— Sin acciones —</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="intel-macro-panel"></div>
+
+      <div class="intel-box" style="margin-top:10px;">
+        <div class="card-head" style="margin-bottom:6px;">
+          <h3 style="margin:0;" id="intel-sym-header">Panel Microestructura y Gammas (GEX)</h3>
+          <span class="subline" id="intel-sym-badge">—</span>
+        </div>
+        <div id="intel-gex-chart"></div>
+        <div id="intel-numeric-cards" class="intel-num-grid"></div>
+        <div id="intel-sym-summary" class="intel-summary" style="margin-top:10px;margin-bottom:0;display:none;"></div>
+      </div>
+
+      <div style="margin-top:14px;">
+        <div class="card-head" style="margin-bottom:6px;">
+          <h3 style="margin:0;font-size:0.88rem;color:var(--text);">Radar Multi-Acción (Click en una fila para inspeccionar)</h3>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticker</th><th>Señal</th><th>Régimen Gamma</th>
+                <th class="num">Call Wall</th><th class="num">Put Wall</th>
+                <th class="num">VPOC</th><th class="num">Soporte</th>
+                <th class="num">Resistencia</th><th class="num">OFI 20d</th><th class="num">R:R</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-intel-radar"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <section class="charts-grid">
@@ -1058,7 +1434,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         paused: false,
         eqMode: "backtest",
         payload: null,
-        timerId: null
+        timerId: null,
+        arenaVisible: {},
+        arenaActiveSid: null,
+        intelSymbol: null
       };
 
       const tokenParam = new URLSearchParams(window.location.search).get("token") || "";
@@ -1457,6 +1836,558 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         }
       }
 
+      function deriveHurdleValues(dates, initialCap) {
+        if (!dates || !dates.length) return [];
+        const d0 = Date.parse(String(dates[0]).slice(0, 10));
+        return dates.map((d, idx) => {
+          const dt = Date.parse(String(d).slice(0, 10));
+          const yrs = (isFinite(d0) && isFinite(dt)) ? Math.max(0, (dt - d0) / (365.25 * 86400000)) : (idx / 252);
+          return initialCap * Math.pow(1.10, yrs);
+        });
+      }
+
+      function getArenaSeriesList(arena) {
+        const curves = (arena && arena.curves) || {};
+        const board = (arena && arena.leaderboard) || [];
+        const cap = Number((arena && arena.initial_capital) || 3000) || 3000;
+        const series = [];
+        let refDates = [];
+
+        board.forEach(item => {
+          const c = curves[item.strategy_id];
+          if (c && Array.isArray(c.equity) && c.equity.length) {
+            if (!refDates.length && Array.isArray(c.dates)) refDates = c.dates;
+            series.push({
+              key: item.strategy_id,
+              label: item.short_name || item.name || item.strategy_id,
+              dates: c.dates || refDates,
+              vals: c.equity.map(Number),
+              color: item.color || "#38bdf8",
+              dash: ""
+            });
+          }
+        });
+
+        const sp = curves.benchmark_sp500 || curves.sp500 || curves.benchmark;
+        if (sp && Array.isArray(sp.equity) && sp.equity.length) {
+          if (!refDates.length && Array.isArray(sp.dates)) refDates = sp.dates;
+          series.push({
+            key: "benchmark_sp500",
+            label: "S&P 500",
+            dates: sp.dates || refDates,
+            vals: sp.equity.map(Number),
+            color: "#94a3b8",
+            dash: "3,3"
+          });
+        }
+
+        const hurdle = curves.hurdle_10pct || curves.hurdle;
+        if (hurdle && Array.isArray(hurdle.equity) && hurdle.equity.length) {
+          series.push({
+            key: "hurdle_10pct",
+            label: "Objetivo 10%",
+            dates: hurdle.dates || refDates,
+            vals: hurdle.equity.map(Number),
+            color: "#f59e0b",
+            dash: "5,4"
+          });
+        } else if (refDates.length) {
+          series.push({
+            key: "hurdle_10pct",
+            label: "Objetivo 10%",
+            dates: refDates,
+            vals: deriveHurdleValues(refDates, cap),
+            color: "#f59e0b",
+            dash: "5,4"
+          });
+        }
+        return { refDates, series };
+      }
+
+      function renderArenaChart(arena) {
+        const togglesEl = document.getElementById("arena-toggles");
+        const chartEl = document.getElementById("arena-chart");
+        const { refDates, series } = getArenaSeriesList(arena);
+
+        if (!series.length || !refDates.length) {
+          togglesEl.innerHTML = "";
+          chartEl.innerHTML = emptySvg("Ejecuta `quantbot arena-backtest` para comparar las estrategias vs S&P 500", 240);
+          return;
+        }
+
+        series.forEach(s => {
+          if (!(s.key in state.arenaVisible)) state.arenaVisible[s.key] = true;
+        });
+
+        togglesEl.innerHTML = series.map(s => {
+          const checked = state.arenaVisible[s.key] ? " checked" : "";
+          return '<label class="arena-toggle">' +
+            '<input type="checkbox" data-arena-series="' + esc(s.key) + '"' + checked + '/>' +
+            '<span class="arena-swatch" style="background:' + esc(s.color) + '"></span>' +
+            '<span>' + esc(s.label) + '</span></label>';
+        }).join("");
+
+        togglesEl.querySelectorAll("input[data-arena-series]").forEach(cb => {
+          cb.addEventListener("change", function () {
+            state.arenaVisible[this.getAttribute("data-arena-series")] = this.checked;
+            renderArenaChart(arena);
+          });
+        });
+
+        const active = series.filter(s => state.arenaVisible[s.key]);
+        if (!active.length) {
+          chartEl.innerHTML = emptySvg("Activa al menos una serie en los checkboxes superiores", 240);
+          return;
+        }
+
+        const w = 780, h = 250, pl = 66, pr = 18, pt = 34, pb = 32;
+        const pw = w - pl - pr, ph = h - pt - pb;
+        const all = [];
+        active.forEach(s => s.vals.forEach(v => { if (isFinite(v)) all.push(v); }));
+        if (!all.length) { chartEl.innerHTML = emptySvg("Sin puntos válidos", h); return; }
+
+        let ymin = Math.min.apply(null, all) * 0.96;
+        let ymax = Math.max.apply(null, all) * 1.04;
+        if (ymax <= ymin) ymax = ymin + 1000;
+
+        const out = ['<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        for (let step = 0; step < 5; step++) {
+          const frac = step / 4;
+          const yv = ymin + (ymax - ymin) * frac;
+          const yp = pt + ph - frac * ph;
+          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="#25334f" stroke-dasharray="3,3"/>');
+          const lbl = ymax < 20000 ? ("$" + Math.round(yv).toLocaleString("en-US")) : ("$" + Math.round(yv / 1000) + "k");
+          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + lbl + '</text>');
+        }
+        const n = refDates.length;
+        [0, Math.floor(n / 2), n - 1].forEach((idx, k) => {
+          const anchor = k === 0 ? "start" : (k === 2 ? "end" : "middle");
+          const xp = pl + (pw * idx) / Math.max(1, n - 1);
+          out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 9) + '" text-anchor="' + anchor + '" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(String(refDates[idx]).slice(0, 10)) + '</text>');
+        });
+        active.forEach(s => {
+          const len = Math.min(n, s.vals.length);
+          const pts = polylinePoints(s.vals.slice(0, len), pl, pt, pw, ph, ymin, ymax);
+          if (pts) {
+            const dAttr = s.dash ? ' stroke-dasharray="' + s.dash + '"' : "";
+            out.push('<polyline fill="none" stroke="' + esc(s.color) + '" stroke-width="2.1"' + dAttr + ' points="' + pts + '"/>');
+          }
+        });
+        let lx = pl, ly = 11;
+        active.forEach(s => {
+          const itemW = Math.max(92, s.label.length * 6.4 + 26);
+          if (lx + itemW > w - pr) { lx = pl; ly += 14; }
+          out.push('<rect x="' + lx + '" y="' + (ly - 4) + '" width="11" height="3" fill="' + esc(s.color) + '"/>');
+          out.push('<text x="' + (lx + 15) + '" y="' + ly + '" fill="#e6edf7" font-size="10">' + esc(s.label) + '</text>');
+          lx += itemW;
+        });
+        out.push("</svg>");
+        chartEl.innerHTML = out.join("");
+      }
+
+      function renderArenaInspector(arena) {
+        const tabsEl = document.getElementById("arena-tabs");
+        const metaEl = document.getElementById("arena-inspector-meta");
+        const posBody = document.getElementById("tbl-arena-positions");
+        const fillsBody = document.getElementById("tbl-arena-fills");
+        const board = (arena && arena.leaderboard) || [];
+
+        if (!board.length) {
+          tabsEl.innerHTML = "";
+          metaEl.textContent = "Sin estrategias configuradas todavía.";
+          posBody.innerHTML = '<tr><td colspan="6" class="empty">Sin posiciones</td></tr>';
+          fillsBody.innerHTML = '<tr><td colspan="6" class="empty">Sin fills</td></tr>';
+          return;
+        }
+
+        if (!state.arenaActiveSid || !board.some(b => b.strategy_id === state.arenaActiveSid)) {
+          const pref = board.find(b => b.strategy_id === "hybrid_alpha");
+          state.arenaActiveSid = pref ? pref.strategy_id : board[0].strategy_id;
+        }
+
+        tabsEl.innerHTML = board.map(b => {
+          const isAct = b.strategy_id === state.arenaActiveSid;
+          return '<button type="button" class="' + (isAct ? "active" : "") + '" data-arena-tab="' + esc(b.strategy_id) + '">' +
+            '<span class="arena-dot" style="background:' + esc(b.color || "#38bdf8") + ';margin-right:6px;vertical-align:middle"></span>' +
+            esc(b.short_name || b.name || b.strategy_id) + '</button>';
+        }).join("");
+
+        tabsEl.querySelectorAll("button[data-arena-tab]").forEach(btn => {
+          btn.addEventListener("click", function () {
+            state.arenaActiveSid = this.getAttribute("data-arena-tab");
+            renderArenaInspector(arena);
+          });
+        });
+
+        const cur = board.find(b => b.strategy_id === state.arenaActiveSid) || board[0];
+        metaEl.innerHTML =
+          '<span><strong style="color:var(--text)">' + esc(cur.name) + '</strong> · ' + esc(cur.description || "") + '</span>' +
+          '<span style="font-family:var(--mono)">Cash: ' + fmtUsd(cur.cash) + ' · Exp: ' + fmtPct(cur.gross_exposure, 1) +
+          ' · Reb: ' + esc(cur.last_rebalance_date || "—") + '</span>';
+
+        const positions = cur.positions || [];
+        if (!positions.length) {
+          posBody.innerHTML = '<tr><td colspan="6" class="empty">Sin posiciones abiertas para ' + esc(cur.short_name || cur.strategy_id) + '</td></tr>';
+        } else {
+          posBody.innerHTML = positions.map(p => {
+            const c = clsSign(p.unrealized_pnl);
+            return '<tr>' +
+              '<td><strong>' + esc(p.symbol) + '</strong></td>' +
+              '<td>' + esc(p.sector) + '</td>' +
+              '<td class="num">' + fmtNum(p.quantity, 4) + '</td>' +
+              '<td class="num">' + fmtUsd(p.market_value) + '</td>' +
+              '<td class="num">' + fmtPct(p.weight_pct, 1) + '</td>' +
+              '<td class="num ' + c + '">' + fmtUsd(p.unrealized_pnl) + '</td>' +
+              '</tr>';
+          }).join("");
+        }
+
+        const fills = (cur.recent_fills || []).slice(0, 12);
+        if (!fills.length) {
+          fillsBody.innerHTML = '<tr><td colspan="6" class="empty">Sin fills recientes para ' + esc(cur.short_name || cur.strategy_id) + '</td></tr>';
+        } else {
+          fillsBody.innerHTML = fills.map(f => {
+            const sideCls = f.side === "BUY" ? "pos" : "neg";
+            return '<tr>' +
+              '<td>' + esc(String(f.filled_at).slice(0, 16).replace("T", " ")) + '</td>' +
+              '<td><strong>' + esc(f.symbol) + '</strong></td>' +
+              '<td class="' + sideCls + '"><strong>' + esc(f.side) + '</strong></td>' +
+              '<td class="num">' + fmtNum(f.quantity, 4) + '</td>' +
+              '<td class="num">' + fmtUsd(f.fill_price) + '</td>' +
+              '<td class="num">' + fmtUsd(f.fee) + '</td>' +
+              '</tr>';
+          }).join("");
+        }
+      }
+
+      function renderArena(data) {
+        const arena = data.arena || {};
+        const capStr = fmtCap(arena.initial_capital || (data.account && data.account.initial_capital));
+        const nStrat = Math.max((arena.leaderboard || []).length, 6);
+        document.getElementById("arena-title").textContent =
+          "Quant Arena — " + nStrat + " Estrategias Compitiendo (" + capStr + " c/u · 0% ETFs)";
+        document.getElementById("arena-status").textContent = arena.generated_at
+          ? ("Backtest Arena: " + String(arena.generated_at).slice(0, 19).replace("T", " "))
+          : (arena.arena_exists ? "Paper Arena activo" : "Esperando arena-backtest / arena-run");
+
+        const lbBody = document.getElementById("tbl-arena-leaderboard");
+        const board = arena.leaderboard || [];
+        if (!board.length) {
+          lbBody.innerHTML = '<tr><td colspan="11" class="empty">Ejecuta arena-backtest o arena-run para poblar el leaderboard</td></tr>';
+        } else {
+          lbBody.innerHTML = board.map(row => {
+            const retCls = clsSign(row.paper_return_pct);
+            const cagrCls = clsSign(row.cagr);
+            const r22Cls = clsSign(row.ret_2022);
+            const r24Cls = clsSign(row.ret_2024);
+            const badgeHtml = row.badge ? (' <span class="arena-badge">' + esc(row.badge) + '</span>') : "";
+            return '<tr>' +
+              '<td><span class="arena-name"><span class="arena-dot" style="background:' + esc(row.color || "#38bdf8") + '"></span><strong>' +
+              esc(row.name || row.strategy_id) + '</strong>' + badgeHtml + '</span></td>' +
+              '<td class="num">' + fmtUsd(row.equity) + '</td>' +
+              '<td class="num ' + retCls + '">' + fmtPct(row.paper_return_pct, 2) + '</td>' +
+              '<td class="num">' + esc(row.positions_count != null ? row.positions_count : 0) + '</td>' +
+              '<td class="num ' + cagrCls + '">' + fmtPct(row.cagr, 2) + '</td>' +
+              '<td class="num">' + fmtNum(row.sharpe, 2) + '</td>' +
+              '<td class="num neg">' + fmtPct(row.max_drawdown, 2) + '</td>' +
+              '<td class="num">' + fmtNum(row.calmar, 2) + '</td>' +
+              '<td class="num ' + r22Cls + '">' + fmtPct(row.ret_2022, 1) + '</td>' +
+              '<td class="num ' + r24Cls + '">' + fmtPct(row.ret_2024, 1) + '</td>' +
+              '<td class="num">' + (row.total_trades != null ? esc(row.total_trades) : "—") + '</td>' +
+              '</tr>';
+          }).join("");
+        }
+
+        renderArenaChart(arena);
+        renderArenaInspector(arena);
+      }
+
+      function fmtCompactUsd(v) {
+        if (v == null || !isFinite(v)) return "—";
+        const n = Number(v);
+        const abs = Math.abs(n);
+        if (abs >= 1e9) return (n < 0 ? "-$" : "$") + (abs / 1e9).toFixed(2) + "B";
+        if (abs >= 1e6) return (n < 0 ? "-$" : "$") + (abs / 1e6).toFixed(2) + "M";
+        if (abs >= 1e3) return (n < 0 ? "-$" : "$") + (abs / 1e3).toFixed(1) + "k";
+        return (n < 0 ? "-$" : "$") + abs.toFixed(0);
+      }
+
+      function regimePillHtml(regime) {
+        const r = String(regime || "N/D");
+        let cls = "policy";
+        if (r === "EXPANSION_RISK_ON") cls = "open";
+        else if (r === "CRISIS_RISK_OFF" || r === "RATE_SHOCK" || r === "LATE_CYCLE_CAUTION") cls = "closed";
+        const style = r === "CRISIS_RISK_OFF"
+          ? ' style="border-color:rgba(239,68,68,0.55);color:#fca5a5;background:rgba(239,68,68,0.14)"'
+          : "";
+        return '<span class="pill ' + cls + '"' + style + '><span class="dot"></span>' + esc(r) + '</span>';
+      }
+
+      function renderGexSvg(snap) {
+        const gamma = (snap && snap.gamma) || {};
+        const strikes = gamma.top_strikes || [];
+        if (gamma.source === "unavailable" || !strikes.length) {
+          return emptySvg(
+            "Gammas GEX no disponibles para " + esc((snap && snap.symbol) || "") +
+            " (source=" + esc(gamma.source || "unavailable") + "; ejecuta quantbot quant-intel sin --no-options)",
+            220
+          );
+        }
+
+        const w = 780, h = 270, pl = 66, pr = 22, pt = 38, pb = 38;
+        const pw = w - pl - pr, ph = h - pt - pb;
+        const spot = Number(snap.spot || gamma.spot || 0);
+
+        const xVals = strikes.map(s => Number(s.strike)).filter(v => isFinite(v) && v > 0);
+        [spot, gamma.call_wall, gamma.put_wall, gamma.gamma_flip].forEach(v => {
+          if (v != null && isFinite(Number(v)) && Number(v) > 0) xVals.push(Number(v));
+        });
+        if (!xVals.length) return emptySvg("Sin strikes válidos para graficar GEX", 220);
+
+        let xMin = Math.min.apply(null, xVals);
+        let xMax = Math.max.apply(null, xVals);
+        const rawSpan = Math.max(1, xMax - xMin);
+        xMin -= rawSpan * 0.05;
+        xMax += rawSpan * 0.05;
+        const xSpan = Math.max(1e-6, xMax - xMin);
+        const xPx = v => pl + ((v - xMin) / xSpan) * pw;
+
+        const sortedStrikes = strikes.map(s => Number(s.strike)).sort((a, b) => a - b);
+        let minStep = rawSpan / Math.max(8, sortedStrikes.length);
+        for (let i = 1; i < sortedStrikes.length; i++) {
+          const d = sortedStrikes[i] - sortedStrikes[i - 1];
+          if (d > 0 && d < minStep) minStep = d;
+        }
+        const bw = Math.max(6, Math.min(26, (minStep / xSpan) * pw * 0.65));
+
+        let yAbsMax = 1;
+        strikes.forEach(s => {
+          const cg = Math.abs(Number(s.call_gex_usd || 0));
+          const pg = Math.abs(Number(s.put_gex_usd || 0));
+          if (cg > yAbsMax) yAbsMax = cg;
+          if (pg > yAbsMax) yAbsMax = pg;
+        });
+        yAbsMax *= 1.15;
+        const yMin = -yAbsMax, yMax = yAbsMax;
+        const yPx = v => pt + ph - ((v - yMin) / (yMax - yMin)) * ph;
+        const yZero = yPx(0);
+
+        const out = ['<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        [-1, -0.5, 0, 0.5, 1].forEach(frac => {
+          const yv = yAbsMax * frac;
+          const yp = yPx(yv);
+          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="' + (frac === 0 ? "#64748b" : "#25334f") + '"' + (frac === 0 ? ' stroke-width="1.2"' : ' stroke-dasharray="3,3"') + '/>');
+          const lbl = frac === 0 ? "$0" : fmtCompactUsd(yv);
+          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(lbl) + '</text>');
+        });
+
+        const labelStep = Math.max(1, Math.ceil(strikes.length / 9));
+        strikes.forEach((b, idx) => {
+          const k = Number(b.strike);
+          const cx = xPx(k);
+          const callG = Math.max(0, Number(b.call_gex_usd || 0));
+          const putG = -Math.abs(Number(b.put_gex_usd || 0));
+          if (callG > 0) {
+            const topY = yPx(callG);
+            out.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, yZero - topY).toFixed(1) + '" rx="2" fill="#22c55e" fill-opacity="0.82"/>');
+          }
+          if (putG < 0) {
+            const botY = yPx(putG);
+            out.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + yZero.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, botY - yZero).toFixed(1) + '" rx="2" fill="#ef4444" fill-opacity="0.82"/>');
+          }
+          if (idx % labelStep === 0 || idx === strikes.length - 1) {
+            out.push('<text x="' + cx.toFixed(1) + '" y="' + (h - 10) + '" text-anchor="middle" fill="#8fa3c4" font-size="10" font-family="monospace">$' + k.toFixed(0) + '</text>');
+          }
+        });
+
+        const markers = [
+          { val: spot, lbl: "Spot $" + spot.toFixed(1), col: "#38bdf8", dash: "", yOff: 12 },
+          { val: gamma.call_wall, lbl: "CW $" + Number(gamma.call_wall || 0).toFixed(1), col: "#22c55e", dash: "4,3", yOff: 24 },
+          { val: gamma.put_wall, lbl: "PW $" + Number(gamma.put_wall || 0).toFixed(1), col: "#ef4444", dash: "4,3", yOff: 24 },
+          { val: gamma.gamma_flip, lbl: "Flip $" + Number(gamma.gamma_flip || 0).toFixed(1), col: "#f59e0b", dash: "2,2", yOff: 36 }
+        ];
+        markers.forEach(m => {
+          if (m.val == null || !isFinite(Number(m.val)) || Number(m.val) <= 0) return;
+          const mx = xPx(Number(m.val));
+          const dAttr = m.dash ? ' stroke-dasharray="' + m.dash + '"' : "";
+          out.push('<line x1="' + mx.toFixed(1) + '" y1="' + pt + '" x2="' + mx.toFixed(1) + '" y2="' + (pt + ph) + '" stroke="' + m.col + '" stroke-width="1.8"' + dAttr + '/>');
+          const anchor = mx > w - pr - 70 ? "end" : (mx < pl + 55 ? "start" : "middle");
+          out.push('<text x="' + mx.toFixed(1) + '" y="' + m.yOff + '" text-anchor="' + anchor + '" fill="' + m.col + '" font-size="9.5" font-weight="700" font-family="monospace">' + esc(m.lbl) + '</text>');
+        });
+
+        out.push('<rect x="' + pl + '" y="4" width="10" height="8" rx="1" fill="#22c55e"/><text x="' + (pl + 14) + '" y="12" fill="#e6edf7" font-size="10">Call GEX (+)</text>');
+        out.push('<rect x="' + (pl + 98) + '" y="4" width="10" height="8" rx="1" fill="#ef4444"/><text x="' + (pl + 112) + '" y="12" fill="#e6edf7" font-size="10">Put GEX (-)</text>');
+        out.push('</svg>');
+        return out.join("");
+      }
+
+      function kvRow(k, v, cls) {
+        return '<div class="intel-kv"><span class="k">' + esc(k) + '</span><span class="v ' + (cls || "") + '">' + esc(v) + '</span></div>';
+      }
+
+      function renderIntelSelectedSymbol(intel) {
+        const syms = (intel && intel.symbols) || {};
+        const order = (intel && intel.radar_order) || Object.keys(syms);
+        const sym = state.intelSymbol && syms[state.intelSymbol] ? state.intelSymbol : order[0];
+        const hdr = document.getElementById("intel-sym-header");
+        const badge = document.getElementById("intel-sym-badge");
+        const chartEl = document.getElementById("intel-gex-chart");
+        const numEl = document.getElementById("intel-numeric-cards");
+        const sumEl = document.getElementById("intel-sym-summary");
+
+        if (!sym || !syms[sym]) {
+          hdr.textContent = "Panel Microestructura y Gammas (GEX)";
+          badge.textContent = "Sin datos";
+          chartEl.innerHTML = emptySvg("Ejecuta `quantbot quant-intel` para generar microestructura y GEX", 190);
+          numEl.innerHTML = "";
+          sumEl.style.display = "none";
+          return;
+        }
+
+        const snap = syms[sym];
+        const g = snap.gamma || {};
+        const o = snap.orderflow || {};
+        const st = snap.structure || {};
+
+        hdr.textContent = sym + " · Spot " + fmtUsd(snap.spot) + " (" + (snap.date || "—") + ")";
+        badge.innerHTML = 'Señal: <strong style="color:var(--accent)">' + esc(snap.combined_signal || "—") +
+          '</strong> · Score: <strong class="' + clsSign(snap.combined_score) + '">' + fmtNum(snap.combined_score, 2) + '</strong>';
+
+        chartEl.innerHTML = renderGexSvg(snap);
+
+        const gRegimeLabel = g.gamma_regime === "NEGATIVE_GAMMA" ? "NEGATIVE" : "POSITIVE";
+        const gRegimeCls = g.gamma_regime === "NEGATIVE_GAMMA" ? "neg" : "pos";
+        const gCard = '<div class="intel-box"><h3>Gammas (Black-Scholes)</h3>' +
+          kvRow("Net GEX ($)", g.source === "unavailable" ? "N/D" : fmtCompactUsd(g.net_gex_usd), clsSign(g.net_gex_usd)) +
+          kvRow("Régimen Gamma", g.source === "unavailable" ? "N/D" : gRegimeLabel, g.source === "unavailable" ? "" : gRegimeCls) +
+          kvRow("Call Wall", g.call_wall != null ? (fmtUsd(g.call_wall) + " (" + fmtPct(g.dist_to_call_wall_pct, 1) + ")") : "N/D") +
+          kvRow("Put Wall", g.put_wall != null ? (fmtUsd(g.put_wall) + " (" + fmtPct(g.dist_to_put_wall_pct, 1) + ")") : "N/D") +
+          kvRow("Gamma Flip", g.gamma_flip != null ? fmtUsd(g.gamma_flip) : "N/D") +
+          kvRow("Ratio OI Call/Put", g.source === "unavailable" ? "N/D" : fmtNum(g.call_put_oi_ratio, 2)) +
+          kvRow("Fuente / Venc.", (g.source || "unavailable") + " (" + (g.expirations_used || 0) + ")") +
+          '</div>';
+
+        const oCard = '<div class="intel-box"><h3>Orderflow</h3>' +
+          kvRow("OFI 20d / 63d", fmtNum(o.ofi_20, 3) + " / " + fmtNum(o.ofi_63, 3), clsSign(o.ofi_20)) +
+          kvRow("VPIN 20d", fmtNum(o.vpin_20, 3)) +
+          kvRow("RVOL 5/60", fmtNum(o.rvol_5_60, 2) + "x") +
+          kvRow("Absorción institucional", o.absorption_detected ? "SÍ (Activa)" : "No", o.absorption_detected ? "pos" : "") +
+          kvRow("VWAP 5d (Dist %)", o.vwap_5d != null ? (fmtUsd(o.vwap_5d) + " (" + fmtPct(o.dist_to_vwap_pct, 2) + ")") : "N/D") +
+          kvRow("CVD intradía", o.intraday_cvd_ratio != null ? fmtNum(o.intraday_cvd_ratio, 3) : "N/D", clsSign(o.intraday_cvd_ratio)) +
+          kvRow("Estado Flujo", o.orderflow_label || "—", clsSign(o.orderflow_score)) +
+          '</div>';
+
+        const sCard = '<div class="intel-box"><h3>Pivotes y Estructura S/R</h3>' +
+          kvRow("Pivot PP", fmtUsd(st.pivot_pp)) +
+          kvRow("R1 / R2", fmtUsd(st.r1) + " / " + fmtUsd(st.r2)) +
+          kvRow("S1 / S2", fmtUsd(st.s1) + " / " + fmtUsd(st.s2)) +
+          kvRow("Camarilla H3 / L3", fmtUsd(st.cam_h3) + " / " + fmtUsd(st.cam_l3)) +
+          kvRow("Volume Profile (VPOC)", fmtUsd(st.vpoc) + " (VAL " + fmtUsd(st.val) + " – VAH " + fmtUsd(st.vah) + ")") +
+          kvRow("Soporte cercano", fmtUsd(st.nearest_support) + " (-" + fmtPct(st.dist_to_support_pct, 1) + " · " + fmtNum(st.dist_to_support_atr, 1) + " ATR)", "pos") +
+          kvRow("Resistencia cercana", fmtUsd(st.nearest_resistance) + " (+" + fmtPct(st.dist_to_resistance_pct, 1) + " · " + fmtNum(st.dist_to_resistance_atr, 1) + " ATR)", "neg") +
+          kvRow("Ratio R:R / Señal", fmtNum(st.risk_reward_ratio, 2) + "x · " + (st.structure_signal || "—")) +
+          '</div>';
+
+        numEl.innerHTML = gCard + oCard + sCard;
+        if (snap.summary_es) {
+          sumEl.textContent = snap.summary_es;
+          sumEl.style.display = "block";
+        } else {
+          sumEl.style.display = "none";
+        }
+      }
+
+      function renderIntel(data) {
+        const intel = data.intel || {};
+        const macroEl = document.getElementById("intel-macro-panel");
+        const updEl = document.getElementById("intel-updated");
+        const selEl = document.getElementById("intel-symbol-select");
+        const radarBody = document.getElementById("tbl-intel-radar");
+
+        if (!intel.exists) {
+          updEl.textContent = "Sin quant_intel.json todavía";
+          macroEl.innerHTML = '<div class="intel-summary">Ejecuta <code>python3 -m quantbot quant-intel</code> o <code>arena-run</code> para generar el análisis Macro, Gammas (GEX), Orderflow y Pivotes.</div>';
+          selEl.innerHTML = '<option value="">— Sin acciones —</option>';
+          radarBody.innerHTML = '<tr><td colspan="10" class="empty">Sin datos en reports/quant_intel.json</td></tr>';
+          renderIntelSelectedSymbol(intel);
+          return;
+        }
+
+        updEl.textContent = intel.generated_at
+          ? ("Intel: " + String(intel.generated_at).slice(0, 19).replace("T", " "))
+          : "Intel activo";
+
+        const m = intel.macro || null;
+        if (!m) {
+          macroEl.innerHTML = '<div class="intel-summary">Sin bloque macro en quant_intel.json.</div>';
+        } else {
+          macroEl.innerHTML =
+            '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:10px;">' +
+              '<div>' + regimePillHtml(m.regime) + ' <span class="subline" style="display:inline;margin-left:8px;">Fecha macro: ' + esc(m.date || "—") + '</span></div>' +
+              '<span class="subline">Score Macro: <strong class="' + clsSign(m.macro_score) + '">' + fmtNum(m.macro_score, 2) + '</strong></span>' +
+            '</div>' +
+            '<div class="intel-macro-grid">' +
+              '<div class="mini-kpi"><div class="lbl">VIX</div><div class="val">' + fmtNum(m.vix, 2) + '</div></div>' +
+              '<div class="mini-kpi"><div class="lbl">Ratio VIX/VIX3M</div><div class="val">' + fmtNum(m.vix_term_ratio, 3) + '</div></div>' +
+              '<div class="mini-kpi"><div class="lbl">Curva 10Y–3M</div><div class="val ' + clsSign(m.yield_curve_10y_3m) + '">' + fmtNum(m.yield_curve_10y_3m, 2) + '%</div></div>' +
+              '<div class="mini-kpi"><div class="lbl">Cambio 10Y 63d</div><div class="val">' + fmtNum(m.tnx_change_63d_bps, 0) + ' bps</div></div>' +
+              '<div class="mini-kpi"><div class="lbl">DXY (Tend 126d)</div><div class="val">' + fmtNum(m.dxy, 2) + ' <span style="font-size:0.75rem;color:var(--muted)">(' + fmtPct(m.dxy_trend_126d, 1) + ')</span></div></div>' +
+              '<div class="mini-kpi"><div class="lbl">Cobre/Oro (126d)</div><div class="val ' + clsSign(m.copper_gold_trend_126d) + '">' + fmtPct(m.copper_gold_trend_126d, 1) + '</div></div>' +
+              '<div class="mini-kpi"><div class="lbl">WTI Petróleo</div><div class="val">' + fmtUsd(m.wti_oil) + '</div></div>' +
+              '<div class="mini-kpi"><div class="lbl">Mult. Riesgo</div><div class="val">' + fmtPct(m.risk_budget_mult, 0) + '</div></div>' +
+            '</div>' +
+            (m.summary_es ? ('<div class="intel-summary">' + esc(m.summary_es) + '</div>') : "");
+        }
+
+        const syms = intel.symbols || {};
+        const order = (intel.radar_order && intel.radar_order.length) ? intel.radar_order : Object.keys(syms);
+        if (!state.intelSymbol || !syms[state.intelSymbol]) {
+          state.intelSymbol = order[0] || null;
+        }
+
+        if (!order.length) {
+          selEl.innerHTML = '<option value="">— Sin acciones —</option>';
+          radarBody.innerHTML = '<tr><td colspan="10" class="empty">Sin símbolos analizados</td></tr>';
+        } else {
+          selEl.innerHTML = order.map(sym => {
+            const snap = syms[sym] || {};
+            const selAttr = sym === state.intelSymbol ? " selected" : "";
+            return '<option value="' + esc(sym) + '"' + selAttr + '>' + esc(sym) + ' · ' + fmtUsd(snap.spot) + ' (' + esc(snap.combined_signal || "NEUTRAL") + ')</option>';
+          }).join("");
+
+          radarBody.innerHTML = order.map(sym => {
+            const snap = syms[sym] || {};
+            const g = snap.gamma || {};
+            const o = snap.orderflow || {};
+            const st = snap.structure || {};
+            const activeCls = sym === state.intelSymbol ? " intel-row-active" : "";
+            const gTxt = g.source === "unavailable" ? "N/D" : (g.gamma_regime === "NEGATIVE_GAMMA" ? "NEGATIVE" : "POSITIVE");
+            const gCls = g.source === "unavailable" ? "" : (g.gamma_regime === "NEGATIVE_GAMMA" ? "neg" : "pos");
+            return '<tr class="intel-row-click' + activeCls + '" data-intel-sym="' + esc(sym) + '">' +
+              '<td><strong>' + esc(sym) + '</strong></td>' +
+              '<td><span class="arena-badge">' + esc(snap.combined_signal || st.structure_signal || "NEUTRAL") + '</span></td>' +
+              '<td class="' + gCls + '">' + esc(gTxt) + '</td>' +
+              '<td class="num">' + (g.call_wall != null ? fmtUsd(g.call_wall) : "N/D") + '</td>' +
+              '<td class="num">' + (g.put_wall != null ? fmtUsd(g.put_wall) : "N/D") + '</td>' +
+              '<td class="num">' + fmtUsd(st.vpoc) + '</td>' +
+              '<td class="num pos">' + fmtUsd(st.nearest_support) + '</td>' +
+              '<td class="num neg">' + fmtUsd(st.nearest_resistance) + '</td>' +
+              '<td class="num ' + clsSign(o.ofi_20) + '">' + fmtNum(o.ofi_20, 3) + '</td>' +
+              '<td class="num">' + fmtNum(st.risk_reward_ratio, 2) + 'x</td>' +
+              '</tr>';
+          }).join("");
+
+          radarBody.querySelectorAll("tr[data-intel-sym]").forEach(row => {
+            row.addEventListener("click", function () {
+              state.intelSymbol = this.getAttribute("data-intel-sym");
+              renderIntel(data);
+            });
+          });
+        }
+
+        renderIntelSelectedSymbol(intel);
+      }
+
       function renderOverview(data) {
         state.payload = data;
         const mkt = data.market || {};
@@ -1524,6 +2455,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         mddEl.className = "kpi-val neg";
         document.getElementById("kpi-bt-win").textContent = "Win rate " + fmtPct(base.win_rate, 1);
 
+        renderArena(data);
+        renderIntel(data);
         renderEquityChart(data);
         renderDrawdownChart(data);
         renderAnnualChart(data);
@@ -1564,6 +2497,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         this.classList.add("active");
         document.getElementById("tab-bt").classList.remove("active");
         if (state.payload) renderEquityChart(state.payload);
+      });
+      document.getElementById("intel-symbol-select").addEventListener("change", function () {
+        state.intelSymbol = this.value || null;
+        if (state.payload) renderIntel(state.payload);
       });
 
       fetchOverview();
@@ -1693,6 +2630,20 @@ class _QuantBotRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 build_overview_payload(self.server.config, self.server.start_monotonic),
+            )
+            return
+
+        if parsed.path == "/api/arena":
+            self._send_json(
+                HTTPStatus.OK,
+                _read_arena_data(self.server.config),
+            )
+            return
+
+        if parsed.path == "/api/intel":
+            self._send_json(
+                HTTPStatus.OK,
+                _read_quant_intel(self.server.config),
             )
             return
 

@@ -54,3 +54,24 @@ Además, incorpora un módulo causal de aprendizaje de errores (`src/quantbot/le
 - El aprendizaje causal mejora tanto el retorno compuesto (**14.52 %** vs **14.29 %** estático) como la selectividad (menos operaciones: **202** vs **207** en 9 años, ~22 operaciones/año) y sobresale en el último ciclo **2022–2026** (**15.58 % CAGR**, Sharpe **0.91**, MaxDD **-17.06 %**).
 - Incluso bajo un castigo sintético de **-2.5 % anual por sesgo de supervivencia**, logra **11.69 % CAGR** (superando tanto el **10.00 %** objetivo como el **11.55 %** del S&P 500 solo precio, con casi 10 puntos menos de drawdown máximo).
 - **(*) Advertencia sobre el Equal-Weight 19.78 %:** un ponderado retrospectivo sobre las 55 ganadoras actuales que sobrevivieron hasta 2026 lleva implícito sesgo de supervivencia histórico, razón por la que validamos con el test `-2.5 %/año` y monitorizamos ahora la cartera en **paper trading en vivo** (donde dicho sesgo es cero).
+
+---
+
+## 5. Quant Arena (6 Estrategias en Paralelo) y Motor Macro + Orderflow + Gammas (GEX) + Pivotes
+
+Para comparar estilos reales sin sesgo hacia adelante desde $3,000 por cartera, `arena.py` y `strategies.py` ejecutan 6 estrategias independientes en paralelo junto a dos módulos institucionales de cálculo puro (`macro.py` y `microstructure.py`):
+
+1. **Macroeconomía causal (`macro.py`):** evalúa `^VIX`, `^VIX3M`, curva `10Y-3M` (`^TNX - ^IRX`), shock de tipos 63d, `DXY`, ratio `Cobre/Oro` (`HG=F / GC=F`) y `WTI` (`CL=F`) para ajustar presupuesto de riesgo (`0.45x – 1.00x`) y sesgos sectoriales en shocks de tipos.
+2. **Orderflow numérico (`microstructure.py`):** *Bulk Volume Classification* (`CLV`), `OFI 20d/63d`, `VPIN`, iliquidez de Amihud, `RVOL 5/60`, detección de absorción institucional y `VWAP 5d / CVD` sobre velas intradía de 5 minutos.
+3. **Pivotes y S&R matemáticos:** Floor Pivots (`PP/R1/R2/S1/S2`), Camarilla (`H3/H4/L3/L4`), Volume Profile 126d (`VPOC/VAH/VAL` del 70 % del volumen en dólares) y *clustering* causal de extremos locales para estimar soportes, resistencias y ratio Riesgo/Beneficio (`R:R`).
+4. **Dealer Gamma Exposure (`Black-Scholes GEX`):** cálculo exacto de Gamma de opciones sobre cadenas reales en vivo (hasta 3 vencimientos $\le 60$ días), identificando `Call Wall`, `Put Wall`, `Gamma Flip` y régimen `POSITIVE_GAMMA` vs `NEGATIVE_GAMMA`.
+
+| Estrategia (2017-12-18 a 2026-12-17, $3,000) | CAGR | Sharpe | MaxDD | Calmar | 2022 | 2024 | Trades |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `equal_weight_15` (Core 15 Acciones) | 20.33 % | 1.02 | -32.70 % | 0.62 | -17.9 % | +42.0 % | 100 |
+| `pure_momentum` (6 Acciones) | 18.13 % | 0.81 | -28.74 % | 0.63 | -1.4 % | +75.8 % | 190 |
+| `macro_orderflow_gamma` (8 Acciones) | **17.25 %** | **0.90** | **-22.68 %** | **0.76** | **-0.4 %** | +37.3 % | 381 |
+| `hybrid_alpha` (8 Acciones Adaptativo) | 14.52 % | 0.79 | -24.00 % | 0.60 | -2.0 % | +58.1 % | 202 |
+| `sector_rotation` (8 Acciones) | 14.02 % | 0.79 | -29.39 % | 0.48 | -21.3 % | +42.5 % | 435 |
+| `quality_reversion` (10 Acciones) | 10.13 % | 0.72 | -26.16 % | 0.39 | -7.8 % | +19.5 % | 328 |
+| S&P 500 (`^GSPC`, solo precio) | 11.55 % | 0.67 | -33.92 % | 0.34 | -19.4 % | +23.3 % | 0 |

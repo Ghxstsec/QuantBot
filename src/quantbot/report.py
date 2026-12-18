@@ -124,13 +124,15 @@ def _render_equity_svg(
     dates: list[str],
     curves: list[tuple[str, list[float], str]],
     initial_capital: float = 3_000.0,
+    height: int = 260,
 ) -> str:
-    w, h = 700, 260
-    pad_l, pad_r, pad_t, pad_b = 62, 18, 28, 34
+    w, h = 700, height
+    valid_curves = [(label, vals, color) for label, vals, color in curves if vals]
+    pad_t = 44 if len(valid_curves) > 6 else (38 if len(valid_curves) > 4 else 28)
+    pad_l, pad_r, pad_b = 62, 18, 32
     plot_w = w - pad_l - pad_r
     plot_h = h - pad_t - pad_b
 
-    valid_curves = [(label, vals, color) for label, vals, color in curves if vals]
     if not valid_curves or not dates:
         return (
             f'<svg viewBox="0 0 {w} {h}" height="{h}" '
@@ -184,22 +186,27 @@ def _render_equity_svg(
             )
 
     # Series polylines
-    for idx, (label, vals, color) in enumerate(aligned):
+    for _idx, (label, vals, color) in enumerate(aligned):
         pts = _polyline_points(vals, pad_l, pad_t, plot_w, plot_h, ymin, ymax)
         dash = ' stroke-dasharray="5,4"' if "Hurdle" in label or "Stress" in label else ""
         parts.append(
-            f'<polyline fill="none" stroke="{color}" stroke-width="2.1"{dash} points="{pts}" />'
+            f'<polyline fill="none" stroke="{color}" stroke-width="2.0"{dash} points="{pts}" />'
         )
 
-    # Legend strip at top
-    lx = pad_l
+    # Legend strip at top (auto-wraps cleanly for multi-strategy views)
+    lx = float(pad_l)
+    ly = 12.0
     for label, _, color in aligned:
-        parts.append(f'<rect x="{lx}" y="8" width="12" height="3" fill="{color}" />')
+        item_w = max(92.0, len(label) * 6.0 + 26.0)
+        if lx + item_w > w - pad_r:
+            lx = float(pad_l)
+            ly += 14.0
+        parts.append(f'<rect x="{lx:.1f}" y="{ly - 4:.1f}" width="11" height="3" fill="{color}" />')
         parts.append(
-            f'<text x="{lx + 16}" y="13" fill="var(--foreground, #0f172a)" font-size="10.5">'
+            f'<text x="{lx + 15:.1f}" y="{ly:.1f}" fill="var(--foreground, #0f172a)" font-size="10">'
             f"{html.escape(label)}</text>"
         )
-        lx += max(110, len(label) * 6 + 34)
+        lx += item_w
 
     parts.append("</svg>")
     return "".join(parts)
@@ -550,6 +557,256 @@ def _normalize_metrics_payload(raw: dict[str, Any], config: StrategyConfig) -> d
     }
 
 
+def _render_arena_card_html(config: StrategyConfig) -> str:
+    """Render compact 6-Strategy Quant Arena card when reports/arena_metrics.json exists."""
+    arena_path = config.reports_dir / "arena_metrics.json"
+    if not arena_path.is_file():
+        return ""
+    try:
+        raw = json.loads(arena_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+
+    try:
+        from quantbot.strategies import STRATEGY_PROFILES
+    except ImportError:
+        STRATEGY_PROFILES = {}
+
+    initial_capital = float(raw.get("initial_capital", config.initial_capital) or config.initial_capital)
+    metrics_map = raw.get("metrics") or raw.get("strategies") or {}
+    if not isinstance(metrics_map, dict):
+        metrics_map = {}
+    profiles_map = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+    curves_raw = raw.get("curves") if isinstance(raw.get("curves"), dict) else {}
+
+    strategy_ids: list[str] = list(STRATEGY_PROFILES.keys()) if STRATEGY_PROFILES else []
+    for k in profiles_map.keys():
+        ks = str(k)
+        if ks not in strategy_ids:
+            strategy_ids.append(ks)
+    for k in metrics_map.keys():
+        ks = str(k)
+        if ks not in strategy_ids and ks not in ("benchmark_sp500", "sp500", "benchmark", "hurdle_10pct", "hurdle"):
+            strategy_ids.append(ks)
+
+    palette = ("#2563eb", "#16a34a", "#7c3aed", "#ea580c", "#0891b2", "#db2777")
+    dates: list[str] = []
+    curve_tuples: list[tuple[str, list[float], str]] = []
+    shared_dates = [str(d) for d in curves_raw["dates"]] if isinstance(curves_raw.get("dates"), list) else []
+
+    def _get_curve_vals(key: str) -> list[float]:
+        nonlocal dates
+        entry = curves_raw.get(key)
+        if isinstance(entry, dict):
+            d, v = _extract_series_pair(entry)
+            if not dates and d:
+                dates = d
+            return v
+        if isinstance(entry, list) and shared_dates:
+            if not dates:
+                dates = shared_dates
+            return [float(x) for x in entry]
+        return []
+
+    def _strat_meta(sid: str, idx: int) -> tuple[str, str]:
+        prof = STRATEGY_PROFILES.get(sid) if STRATEGY_PROFILES else None
+        p_dict = profiles_map.get(sid) if isinstance(profiles_map.get(sid), dict) else {}
+        label = (
+            getattr(prof, "short_name", None)
+            or getattr(prof, "name", None)
+            or p_dict.get("short_name")
+            or p_dict.get("name")
+            or (metrics_map.get(sid, {}) if isinstance(metrics_map.get(sid), dict) else {}).get("name")
+            or sid
+        )
+        color = getattr(prof, "color", None) or p_dict.get("color") or palette[idx % len(palette)]
+        return str(label), str(color)
+
+    for idx, sid in enumerate(strategy_ids):
+        label, color = _strat_meta(sid, idx)
+        vals = _get_curve_vals(sid)
+        if vals:
+            curve_tuples.append((label, vals, color))
+
+    sp_vals = _get_curve_vals("benchmark_sp500") or _get_curve_vals("sp500") or _get_curve_vals("benchmark")
+    if sp_vals:
+        curve_tuples.append(("S&P 500", sp_vals, "var(--chart-2, #64748b)"))
+
+    hurdle_vals = _get_curve_vals("hurdle_10pct") or _get_curve_vals("hurdle")
+    if not hurdle_vals and dates and curve_tuples:
+        hurdle_vals, _ = _derive_hurdle_and_stress(dates, curve_tuples[0][1], initial_capital, 0.0)
+    if hurdle_vals:
+        curve_tuples.append(("10% Hurdle", hurdle_vals, "var(--chart-3, #d97706)"))
+
+    arena_svg = _render_equity_svg(
+        dates,
+        curve_tuples,
+        initial_capital=initial_capital,
+        height=230,
+    )
+
+    row_keys = list(strategy_ids)
+    for bkey in ("benchmark_sp500", "sp500", "benchmark"):
+        if isinstance(metrics_map.get(bkey), dict):
+            row_keys.append(bkey)
+            break
+
+    rows_html = ""
+    for idx, key in enumerate(row_keys):
+        m = metrics_map.get(key)
+        if not isinstance(m, dict):
+            continue
+        is_bench = key in ("benchmark_sp500", "sp500", "benchmark")
+        if is_bench:
+            label, color = "S&P 500 (^GSPC)", "var(--chart-2, #64748b)"
+        else:
+            label, color = _strat_meta(key, idx)
+        ann = m.get("annual_returns") if isinstance(m.get("annual_returns"), dict) else {}
+        r22 = ann.get("2022") if "2022" in ann else ann.get(2022)
+        r24 = ann.get("2024") if "2024" in ann else ann.get(2024)
+        rows_html += (
+            "<tr>"
+            f"<td><span style='display:inline-block;width:8px;height:8px;border-radius:50%;background:{html.escape(color)};margin-right:6px;'></span>"
+            f"<strong>{html.escape(label)}</strong></td>"
+            f"<td class='mono'>{_fmt_pct(m.get('cagr'))}</td>"
+            f"<td class='mono'>{_fmt_num(m.get('sharpe'))}</td>"
+            f"<td class='mono neg'>{_fmt_pct(m.get('max_drawdown'))}</td>"
+            f"<td class='mono'>{_fmt_num(m.get('calmar'))}</td>"
+            f"<td class='mono'>{_fmt_pct(r22)}</td>"
+            f"<td class='mono'>{_fmt_pct(r24)}</td>"
+            f"<td class='mono'>{int(m.get('total_trades', 0) or 0)}</td>"
+            "</tr>"
+        )
+
+    if not rows_html and not curve_tuples:
+        return ""
+    if not rows_html:
+        rows_html = "<tr><td colspan='8' class='muted'>No arena strategy metrics found.</td></tr>"
+
+    return (
+        "<section class='card' style='padding:12px 14px;'>"
+        f"<h2 style='margin-bottom:6px;'>6-Strategy Quant Arena (${initial_capital:,.0f} Start, 0% ETFs)</h2>"
+        f"{arena_svg}"
+        "<div class='table-wrap' style='margin-top:8px;'>"
+        "<table>"
+        "<thead><tr>"
+        "<th>Strategy</th><th>CAGR</th><th>Sharpe</th><th>Max DD</th>"
+        "<th>Calmar</th><th>2022</th><th>2024</th><th>Trades</th>"
+        "</tr></thead>"
+        f"<tbody>{rows_html}</tbody>"
+        "</table>"
+        "</div>"
+        "</section>"
+    )
+
+
+def _render_quant_intel_card_html(config: StrategyConfig) -> str:
+    """Render compact Macro & Quant Microstructure Snapshot card when reports/quant_intel.json exists."""
+    intel_path = config.reports_dir / "quant_intel.json"
+    if not intel_path.is_file():
+        return ""
+    try:
+        raw = json.loads(intel_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+
+    macro = raw.get("macro") if isinstance(raw.get("macro"), dict) else {}
+    symbols = raw.get("symbols") if isinstance(raw.get("symbols"), dict) else {}
+    if not macro and not symbols:
+        return ""
+
+    raw_order = raw.get("radar_order")
+    if isinstance(raw_order, list):
+        order = [str(s) for s in raw_order if str(s) in symbols]
+        for sym in symbols:
+            if sym not in order:
+                order.append(sym)
+    else:
+        order = list(symbols.keys())
+
+    macro_html = ""
+    if macro:
+        regime = str(macro.get("regime") or "N/A")
+        regime_cls = (
+            "pos"
+            if regime == "EXPANSION_RISK_ON"
+            else ("neg" if regime == "CRISIS_RISK_OFF" else "warn")
+        )
+        vix = _fmt_num(macro.get("vix"), 1)
+        vix_ratio = _fmt_num(macro.get("vix_term_ratio"), 2)
+        curve = _fmt_num(macro.get("yield_curve_10y_3m"), 2)
+        chg_bps = _fmt_num(macro.get("tnx_change_63d_bps"), 0)
+        dxy = _fmt_num(macro.get("dxy"), 1)
+        wti = _fmt_usd(macro.get("wti_oil"))
+        risk_mult = _fmt_pct(macro.get("risk_budget_mult"), 0)
+        macro_html = (
+            "<div style='display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;font-size:0.82rem;'>"
+            f"<span class='chip {regime_cls}'><strong>{html.escape(regime)}</strong></span>"
+            f"<span class='mono muted'>VIX {vix} (VIX/3M {vix_ratio}) · 10Y-3M {curve}% · 10Y 63d {chg_bps} bps · "
+            f"DXY {dxy} · WTI {wti} · Risk Mult {risk_mult}</span>"
+            "</div>"
+        )
+
+    radar_rows = ""
+    for sym in order[:6]:
+        snap = symbols.get(sym)
+        if not isinstance(snap, dict):
+            continue
+        gamma = snap.get("gamma") if isinstance(snap.get("gamma"), dict) else {}
+        of = snap.get("orderflow") if isinstance(snap.get("orderflow"), dict) else {}
+        st = snap.get("structure") if isinstance(snap.get("structure"), dict) else {}
+
+        g_src = str(gamma.get("source") or "unavailable")
+        if g_src == "unavailable":
+            g_txt, g_cls = "N/A", "muted"
+        else:
+            g_reg = str(gamma.get("gamma_regime") or "POSITIVE_GAMMA")
+            g_txt = "NEGATIVE" if g_reg == "NEGATIVE_GAMMA" else "POSITIVE"
+            g_cls = "neg" if g_txt == "NEGATIVE" else "pos"
+
+        cw = _fmt_usd(gamma.get("call_wall")) if gamma.get("call_wall") is not None else "—"
+        pw = _fmt_usd(gamma.get("put_wall")) if gamma.get("put_wall") is not None else "—"
+        ofi20 = of.get("ofi_20")
+        ofi_cls = "pos" if isinstance(ofi20, (int, float)) and ofi20 > 0 else ("neg" if isinstance(ofi20, (int, float)) and ofi20 < 0 else "")
+        signal = str(snap.get("combined_signal") or st.get("structure_signal") or "NEUTRAL")
+
+        radar_rows += (
+            "<tr>"
+            f"<td><strong>{html.escape(str(sym))}</strong></td>"
+            f"<td class='mono'>{_fmt_usd(snap.get('spot'))}</td>"
+            f"<td class='mono {g_cls}'>{html.escape(g_txt)}</td>"
+            f"<td class='mono'>{cw}</td>"
+            f"<td class='mono'>{pw}</td>"
+            f"<td class='mono'>{_fmt_usd(st.get('vpoc'))}</td>"
+            f"<td class='mono {ofi_cls}'>{_fmt_num(ofi20, 3)}</td>"
+            f"<td class='mono'>{html.escape(signal)}</td>"
+            "</tr>"
+        )
+
+    if not radar_rows:
+        radar_rows = "<tr><td colspan='8' class='muted'>No equity microstructure rows available.</td></tr>"
+
+    return (
+        "<section class='card' style='padding:12px 14px;'>"
+        "<h2 style='margin-bottom:6px;'>Macro &amp; Quant Microstructure Snapshot</h2>"
+        f"{macro_html}"
+        "<div class='table-wrap'>"
+        "<table>"
+        "<thead><tr>"
+        "<th>Symbol</th><th>Spot</th><th>Gamma Regime</th><th>Call Wall</th>"
+        "<th>Put Wall</th><th>VPOC</th><th>OFI 20d</th><th>Signal</th>"
+        "</tr></thead>"
+        f"<tbody>{radar_rows}</tbody>"
+        "</table>"
+        "</div>"
+        "</section>"
+    )
+
+
 def generate_html_report(
     config: StrategyConfig,
     metrics_json_path: Path | None = None,
@@ -756,6 +1013,8 @@ def generate_html_report(
         alerts_rows_html = "<tr><td colspan='5' class='muted'>No RSS risk alerts recorded.</td></tr>"
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    arena_card_html = _render_arena_card_html(config)
+    quant_intel_card_html = _render_quant_intel_card_html(config)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -970,6 +1229,10 @@ def generate_html_report(
         <div class="kpi-sub">Pos: {snapshot.positions_count} | Bot RAM: {ram_mb:.1f} MB</div>
       </div>
     </section>
+
+    {arena_card_html}
+
+    {quant_intel_card_html}
 
     <section class="card">
       <h2>Growth of ${config.initial_capital:,.0f}: Strategy vs S&amp;P 500 vs 10% Hurdle vs Survivorship Stress (-2.5%/yr)</h2>
