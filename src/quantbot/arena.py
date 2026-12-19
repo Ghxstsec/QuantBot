@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from datetime import date, datetime, timezone
+import hashlib
 import inspect
 import json
 import logging
@@ -18,16 +19,17 @@ from typing import Any
 import pandas as pd
 
 from quantbot.backtest import (
-    _SimPosition,
-    _QueuedOrder,
-    _build_calendar,
-    _compute_atr_20,
-    _execute_pending_orders,
-    _get_price_at,
+    MissingOpenPolicy,
+    RebalanceOrderPolicy,
+    StopLossPolicy,
+    _get_git_commit,
     _normalize_df,
+    _serialize_effective_config,
+    build_artifact_metadata,
     compute_metrics,
     run_backtest,
     run_benchmark_series,
+    run_portfolio_simulation,
 )
 from quantbot.broker import LocalPaperBroker, get_process_ram_mb
 from quantbot.calendar_us import last_trading_day
@@ -44,7 +46,12 @@ from quantbot.daemon import (
     _extract_symbol_df,
     _select_candidate_symbols,
 )
-from quantbot.macro import MacroDataProvider, evaluate_macro_regime
+from quantbot.macro import (
+    MacroDataProvider,
+    MacroEvaluationResult,
+    evaluate_macro_regime,
+    evaluate_macro_regime_with_status,
+)
 from quantbot.microstructure import (
     GammaProfile,
     OptionsGammaAnalyzer,
@@ -60,10 +67,46 @@ from quantbot.models import (
 )
 from quantbot.strategies import (
     STRATEGY_PROFILES,
+    StrategyProfile,
     _ensure_lowercase_ohlcv,
     create_strategy,
+    get_strategy_profiles,
     strategy_db_path,
 )
+
+DAILY_SNAPSHOT_CUTOFF_POLICY = "nyse_16_00_et_close_eod_final_else_intraday"
+VALID_MACRO_MISSING_POLICIES: tuple[str, ...] = ("neutral_fallback", "skip_rebalance")
+CONTROL_DELIBERATE_DIFFS_VS_ACTIVE: dict[str, list[str]] = {
+    "ew_universe_unscaled": [
+        "No macro risk-budget scaling (always targets 100% gross across eligible equities).",
+        "No active ranking/selection (no momentum, orderflow/OFI, pivots, GEX, or sector tilts).",
+        "No stop-loss exits and no RSS news red-flag filter/exit.",
+        "Distinct from equal_weight_15 (uses all eligible equities passing min_price, not top-15 sector-capped).",
+    ],
+    "ew_universe_macro_scaled": [
+        "Shares the exact single-cycle macro budget target with macro_orderflow_gamma (uninvested weight stays in cash).",
+        "No active ranking/selection (no momentum, orderflow/OFI, pivots, GEX, or sector tilts).",
+        "No stop-loss exits and no RSS news red-flag filter/exit.",
+        "Distinct from equal_weight_15 (uses all eligible equities passing min_price, not top-15 sector-capped).",
+        "Comparing Control B vs macro_orderflow_gamma tests the bundle of active rules, not GEX in isolation.",
+    ],
+}
+
+
+def _compute_config_hash(
+    strat_cfg: StrategyConfig,
+    profile: StrategyProfile,
+    run_mode: str,
+    macro_missing_policy: str,
+) -> str:
+    payload = {
+        "effective_config": _serialize_effective_config(strat_cfg),
+        "profile": asdict(profile),
+        "run_mode": run_mode,
+        "macro_missing_policy": macro_missing_policy,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
 from quantbot.strategy import _slice_as_of
 
 
@@ -233,6 +276,99 @@ def compute_and_save_quant_intel(
     return payload
 
 
+def effective_strategy_config(config: StrategyConfig, strategy_id: str) -> StrategyConfig:
+    """Resolve effective StrategyConfig per strategy; preserve user overrides for hybrid_alpha."""
+    all_profiles = get_strategy_profiles(include_controls=True)
+    if strategy_id not in all_profiles:
+        raise ValueError(f"Unknown strategy_id: {strategy_id!r}")
+    profile = all_profiles[strategy_id]
+    db_path = strategy_db_path(config, strategy_id)
+    if strategy_id == "hybrid_alpha":
+        # Preserve caller/env top_k, rebalance_every_n_days, and stop_loss_min_pct
+        return replace(config, paper_db_path=db_path)
+    return replace(
+        config,
+        paper_db_path=db_path,
+        top_k=profile.top_k,
+        rebalance_every_n_days=profile.rebalance_days,
+        stop_loss_min_pct=(
+            profile.stop_loss_pct
+            if profile.use_stop_loss
+            else config.stop_loss_min_pct
+        ),
+    )
+
+
+def inspect_hybrid_backtest_vs_arena_paper_diff(config: StrategyConfig) -> dict[str, Any]:
+    """Compare Hybrid config and execution semantics between backtest.run_backtest and ArenaDaemon."""
+    profile = STRATEGY_PROFILES["hybrid_alpha"]
+    legacy_arena_cfg = replace(
+        config,
+        paper_db_path=strategy_db_path(config, "hybrid_alpha"),
+        top_k=profile.top_k,
+        rebalance_every_n_days=profile.rebalance_days,
+        stop_loss_min_pct=profile.stop_loss_pct,
+    )
+    aligned_arena_cfg = effective_strategy_config(config, "hybrid_alpha")
+
+    legacy_diffs: dict[str, dict[str, Any]] = {}
+    config_fields_diff: dict[str, dict[str, Any]] = {}
+    for f in fields(StrategyConfig):
+        if f.name in ("paper_db_path",):
+            continue
+        bt_val = getattr(config, f.name)
+        leg_val = getattr(legacy_arena_cfg, f.name)
+        al_val = getattr(aligned_arena_cfg, f.name)
+        if bt_val != leg_val:
+            legacy_diffs[f.name] = {"backtest": bt_val, "legacy_arena_paper": leg_val}
+        if bt_val != al_val:
+            config_fields_diff[f.name] = {"backtest": bt_val, "arena_paper": al_val}
+
+    return {
+        "strategy_id": "hybrid_alpha",
+        "legacy_config_diffs_fixed": legacy_diffs,
+        "config_fields_diff": config_fields_diff,
+        "execution_and_signal_diffs": [
+            {
+                "aspect": "slippage_model",
+                "backtest": "flat config.base_slippage_bps",
+                "arena_paper": "max(config.base_slippage_bps, 0.02 * daily_vol_bps)",
+                "status": "intentional_difference_kept_explicit",
+            },
+            {
+                "aspect": "stop_evaluation_timing",
+                "backtest": "close_trigger_next_open_fill (NOT intraday)",
+                "arena_paper": "live_quote_immediate_market_fill",
+                "status": "intentional_difference_kept_explicit",
+            },
+            {
+                "aspect": "stop_cooldown",
+                "backtest": f"{config.cooldown_days} trading sessions persistent",
+                "arena_paper": "stopped_today in-memory only (not persisted across restarts)",
+                "status": "known_divergence_to_address_separately",
+            },
+            {
+                "aspect": "news_sentiment_filter",
+                "backtest": "None (not historically available)",
+                "arena_paper": "Yahoo RSS red_flag block + -4% defensive exit",
+                "status": "live_only_data",
+            },
+            {
+                "aspect": "buy_sizing_and_rounding",
+                "backtest": "exact float up to available cash",
+                "arena_paper": "0.995 cash buffer + floor to 6 decimals",
+                "status": "intentional_live_safety_margin",
+            },
+            {
+                "aspect": "quarterly_ic_cadence",
+                "backtest": "loop i >= learning_horizon_days and i % learning_horizon_days == 0",
+                "arena_paper": "per-cycle trading_days_since_last >= learning_horizon_days",
+                "status": "known_cadence_difference",
+            },
+        ],
+    }
+
+
 def run_strategy_backtest(
     strategy_id: str,
     panel: dict[str, pd.DataFrame],
@@ -243,8 +379,9 @@ def run_strategy_backtest(
     start_date: str | None = None,
     end_date: str | None = None,
     macro_panel: dict[str, pd.Series] | None = None,
+    missing_open_policy: MissingOpenPolicy = "expire",
 ) -> dict[str, Any]:
-    """Run causal next-day-open backtest for any of the 6 registered arena strategies."""
+    """Run causal next-day-open backtest for any registered arena strategy via canonical engine."""
     if strategy_id not in STRATEGY_PROFILES:
         raise ValueError(f"Unknown strategy_id: {strategy_id!r}")
     for sym in panel:
@@ -262,48 +399,8 @@ def run_strategy_backtest(
             end_date=end_date,
             name=profile.name,
             enable_learning=True,
+            missing_open_policy=missing_open_policy,
         )
-
-    clean_panel = {sym: _normalize_df(df) for sym, df in panel.items() if not df.empty}
-    clean_bench = (
-        _normalize_df(benchmark_df)
-        if (benchmark_df is not None and not benchmark_df.empty)
-        else None
-    )
-
-    calendar = _build_calendar(clean_panel, clean_bench)
-    if calendar.empty:
-        empty_series = pd.Series(dtype=float)
-        return {
-            "metrics": compute_metrics(profile.name, empty_series, [], 0.0),
-            "equity_curve": empty_series,
-            "drawdown_curve": empty_series,
-            "trades": [],
-        }
-
-    ready_dates: list[pd.Timestamp] = []
-    for df in clean_panel.values():
-        if len(df) >= config.min_history_days:
-            ready_dates.append(pd.Timestamp(df.index[config.min_history_days - 1]))
-    ready_dates.sort()
-    if ready_dates:
-        warmup_idx = min(30, len(ready_dates)) - 1
-        warmup_date = ready_dates[warmup_idx]
-    else:
-        warmup_date = calendar[0]
-
-    eff_start = pd.Timestamp(start_date) if start_date is not None else warmup_date
-    eff_end = pd.Timestamp(end_date) if end_date is not None else calendar[-1]
-    sim_dates = calendar[(calendar >= eff_start) & (calendar <= eff_end)]
-
-    if sim_dates.empty:
-        empty_series = pd.Series(dtype=float)
-        return {
-            "metrics": compute_metrics(profile.name, empty_series, [], 0.0),
-            "equity_curve": empty_series,
-            "drawdown_curve": empty_series,
-            "trades": [],
-        }
 
     strategy = create_strategy(strategy_id, config)
     eff_macro_panel = macro_panel
@@ -314,123 +411,54 @@ def run_strategy_backtest(
     if eff_macro_panel is not None and "macro_panel" in sig_params:
         compute_kwargs["macro_panel"] = eff_macro_panel
 
-    slip = (slippage_bps if slippage_bps is not None else config.base_slippage_bps) / 10_000.0
+    def _target_fn(
+        dt: pd.Timestamp,
+        _day_idx: int,
+        clean_panel: dict[str, pd.DataFrame],
+        active_holdings: set[str],
+        _learner: Any,
+    ) -> tuple[dict[str, float], dict[str, float] | None, dict[str, bool] | None]:
+        target: TargetPortfolio = strategy.compute_signals(
+            as_of_date=dt,
+            panel=clean_panel,
+            sector_map=sector_map,
+            current_holdings=active_holdings,
+            **compute_kwargs,
+        )
+        return target.weights, None, None
 
-    cash = float(config.initial_capital)
-    positions: dict[str, _SimPosition] = {}
-    pending_orders: list[_QueuedOrder] = []
-    cooldown_until: dict[str, int] = {}
-    trades: list[dict[str, Any]] = []
-    turnover_dollars = 0.0
-    last_rebal_idx: int | None = None
-
-    equity_points: list[float] = []
-    date_points: list[pd.Timestamp] = []
-
-    for i, dt in enumerate(sim_dates):
-        if pending_orders:
-            cash, traded = _execute_pending_orders(
-                orders=pending_orders,
-                dt=dt,
-                clean_panel=clean_panel,
-                sector_map=sector_map,
-                positions=positions,
-                cash=cash,
-                slip=slip,
-                trades=trades,
-            )
-            turnover_dollars += traded
-            pending_orders = []
-
-        for sym, pos in positions.items():
-            close_px = _get_price_at(clean_panel[sym], dt, "close")
-            if close_px is not None:
-                pos.last_price = close_px
-                pos.peak_price = max(pos.peak_price, close_px)
-
-        equity = cash + sum(pos.quantity * pos.last_price for pos in positions.values())
-        date_points.append(dt)
-        equity_points.append(float(equity))
-
-        if i + 1 >= len(sim_dates):
-            break
-
-        stopped_syms: set[str] = set()
-        if profile.use_stop_loss:
-            for sym, pos in positions.items():
-                df_slice = _slice_as_of(clean_panel[sym], dt)
-                atr_20 = _compute_atr_20(df_slice)
-                stop_dist = max(
-                    config.stop_loss_atr_mult * atr_20,
-                    profile.stop_loss_pct * pos.peak_price,
-                )
-                stop_level = pos.peak_price - stop_dist
-                if pos.last_price < stop_level:
-                    pending_orders.append(_QueuedOrder("SELL", sym, pos.quantity, "STOP_LOSS"))
-                    cooldown_until[sym] = i + config.cooldown_days
-                    stopped_syms.add(sym)
-
-        if last_rebal_idx is None or (i - last_rebal_idx) >= profile.rebalance_days:
-            last_rebal_idx = i
-            active_holdings = set(positions.keys()) - stopped_syms
-            target: TargetPortfolio = strategy.compute_signals(
-                as_of_date=dt,
-                panel=clean_panel,
-                sector_map=sector_map,
-                current_holdings=active_holdings,
-                **compute_kwargs,
-            )
-
-            target_weights = {
-                sym: w
-                for sym, w in target.weights.items()
-                if sym not in stopped_syms and cooldown_until.get(sym, -1) <= i
-            }
-
-            sell_orders: list[_QueuedOrder] = []
-            buy_orders: list[_QueuedOrder] = []
-
-            for sym, pos in positions.items():
-                if sym in stopped_syms:
-                    continue
-                if sym not in target_weights:
-                    sell_orders.append(_QueuedOrder("SELL", sym, pos.quantity, "REBALANCE_EXIT"))
-
-            min_order_dollars = max(15.0, 0.005 * equity)
-            band_dollars = config.rebalance_band_pct * equity
-            for sym, w in target_weights.items():
-                close_px = _get_price_at(clean_panel[sym], dt, "close")
-                if close_px is None:
-                    continue
-                target_val = equity * w
-                cur_pos = positions.get(sym)
-                cur_val = (cur_pos.quantity * close_px) if cur_pos is not None else 0.0
-                diff_val = target_val - cur_val
-
-                if cur_pos is not None and abs(diff_val) < max(min_order_dollars, band_dollars):
-                    continue
-
-                if diff_val < -min_order_dollars and cur_pos is not None:
-                    trim_qty = min(cur_pos.quantity, abs(diff_val) / close_px)
-                    if trim_qty > 1e-9:
-                        sell_orders.append(_QueuedOrder("SELL", sym, trim_qty, "REBALANCE_TRIM"))
-                elif diff_val > min_order_dollars:
-                    add_qty = diff_val / close_px
-                    if add_qty > 1e-9:
-                        buy_orders.append(_QueuedOrder("BUY", sym, add_qty, "REBALANCE_BUY"))
-
-            pending_orders.extend(sell_orders)
-            pending_orders.extend(buy_orders)
-
-    equity_curve = pd.Series(equity_points, index=pd.DatetimeIndex(date_points), dtype=float)
-    drawdown_curve = equity_curve / equity_curve.cummax() - 1.0
-    metrics = compute_metrics(profile.name, equity_curve, trades, turnover_dollars)
-    return {
-        "metrics": metrics,
-        "equity_curve": equity_curve,
-        "drawdown_curve": drawdown_curve,
-        "trades": trades,
-    }
+    return run_portfolio_simulation(
+        panel=panel,
+        benchmark_df=benchmark_df,
+        sector_map=sector_map,
+        config=config,
+        target_weights_fn=_target_fn,
+        name=profile.name,
+        rebalance_mode="every_n_days",
+        rebalance_every_n_days=profile.rebalance_days,
+        use_warmup=True,
+        stop_policy=StopLossPolicy(
+            enabled=profile.use_stop_loss,
+            stop_loss_pct=profile.stop_loss_pct,
+            atr_mult=config.stop_loss_atr_mult,
+            cooldown_days=config.cooldown_days,
+        ),
+        order_policy=RebalanceOrderPolicy(
+            min_order_dollars_floor=15.0,
+            min_order_equity_pct=0.005,
+            rebalance_band_pct=config.rebalance_band_pct,
+            use_band_for_existing=True,
+            exit_reason="REBALANCE_EXIT",
+            trim_reason="REBALANCE_TRIM",
+            buy_reason="REBALANCE_BUY",
+        ),
+        slippage_bps=slippage_bps,
+        annual_drag=0.0,
+        start_date=start_date,
+        end_date=end_date,
+        enable_learning=False,
+        missing_open_policy=missing_open_policy,
+    )
 
 
 def _align_curve_payload(
@@ -572,8 +600,20 @@ def run_arena_backtest(
         "hurdle_10pct": hurdle_10pct,
     }
 
+    metadata = build_artifact_metadata(
+        config=config,
+        panel=panel,
+        benchmark_df=benchmark_df,
+        start_date=base_start,
+        end_date=base_end,
+        n_sessions=len(base_index),
+        run_prefix="arena",
+        macro_panel=eff_macro_panel,
+        missing_open_policy=str(primary.get("missing_open_policy", "expire")),  # type: ignore[arg-type]
+        live_only_signals_not_used=["options_gamma_gex", "intraday_5m_vwap_cvd", "rss_news_sentiment"],
+    )
     payload: dict[str, Any] = {
-        "generated_at": _utc_now_iso(),
+        **metadata,
         "initial_capital": float(config.initial_capital),
         "profiles": {sid: asdict(profile) for sid, profile in STRATEGY_PROFILES.items()},
         "metrics": {key: asdict(res["metrics"]) for key, res in all_curves_src.items()},
@@ -604,7 +644,7 @@ def run_arena_backtest(
 
 
 class ArenaDaemon:
-    """Autonomous multi-strategy paper-trading daemon running all 6 arena strategies."""
+    """Autonomous multi-strategy paper-trading daemon running the 6 arena strategies (plus optional EW controls)."""
 
     def __init__(
         self,
@@ -614,10 +654,30 @@ class ArenaDaemon:
         sector_map: dict[str, str] | None = None,
         macro_provider: MacroDataProvider | None = None,
         gamma_analyzer: OptionsGammaAnalyzer | None = None,
+        *,
+        include_controls: bool = False,
+        run_id: str | None = None,
+        run_mode: str = "pilot",
+        macro_missing_policy: str = "neutral_fallback",
     ) -> None:
+        if run_mode not in ("pilot", "formal"):
+            raise ValueError(f"Invalid run_mode {run_mode!r}; expected 'pilot' or 'formal'.")
+        if macro_missing_policy not in VALID_MACRO_MISSING_POLICIES:
+            raise ValueError(
+                f"Invalid macro_missing_policy {macro_missing_policy!r}; "
+                f"expected one of {VALID_MACRO_MISSING_POLICIES}."
+            )
+
         self.config = config
         self.config.ensure_dirs()
         self.sector_map = dict(sector_map) if sector_map is not None else dict(SECTOR_MAP)
+        self.include_controls = bool(include_controls)
+        self.run_mode = str(run_mode)
+        self.run_id = run_id.strip() if (run_id and run_id.strip()) else f"{self.run_mode}-default"
+        self.macro_missing_policy = str(macro_missing_policy)
+        self.profiles: dict[str, StrategyProfile] = get_strategy_profiles(
+            include_controls=self.include_controls
+        )
         self.logger = _setup_arena_logger(self.config.log_path)
 
         if provider is not None:
@@ -646,22 +706,19 @@ class ArenaDaemon:
         )
 
         self.configs: dict[str, StrategyConfig] = {}
+        self.config_hashes: dict[str, str] = {}
         self.brokers: dict[str, LocalPaperBroker] = {}
         self.strategies: dict[str, Any] = {}
 
-        for sid, profile in STRATEGY_PROFILES.items():
-            strat_cfg = replace(
-                self.config,
-                paper_db_path=strategy_db_path(self.config, sid),
-                top_k=profile.top_k,
-                rebalance_every_n_days=profile.rebalance_days,
-                stop_loss_min_pct=(
-                    profile.stop_loss_pct
-                    if profile.use_stop_loss
-                    else self.config.stop_loss_min_pct
-                ),
-            )
+        for sid, profile in self.profiles.items():
+            strat_cfg = effective_strategy_config(self.config, sid)
             self.configs[sid] = strat_cfg
+            self.config_hashes[sid] = _compute_config_hash(
+                strat_cfg,
+                profile,
+                self.run_mode,
+                self.macro_missing_policy,
+            )
             self.brokers[sid] = LocalPaperBroker(strat_cfg, sector_map=self.sector_map)
             self.strategies[sid] = create_strategy(sid, strat_cfg)
 
@@ -759,13 +816,24 @@ class ArenaDaemon:
         macro_panel: dict[str, pd.Series] | None = None,
         gamma_profiles: dict[str, GammaProfile] | None = None,
         intraday_5m: dict[str, pd.DataFrame] | None = None,
+        *,
+        macro_eval: MacroEvaluationResult | None = None,
+        shared_macro_budget: float | None = None,
+        macro_budget_note: str | None = None,
+        skip_rebalance_due_to_macro: bool = False,
+        git_commit: str | None = None,
+        news_data_status: str = "unknown",
+        gamma_data_status: str = "unknown",
+        intraday_data_status: str = "unknown",
+        persist_snapshot: bool = True,
     ) -> dict[str, Any]:
-        profile = STRATEGY_PROFILES[strategy_id]
+        profile = self.profiles.get(strategy_id) or get_strategy_profiles(include_controls=True)[strategy_id]
         strat_cfg = self.configs[strategy_id]
         broker = self.brokers[strategy_id]
         strategy = self.strategies[strategy_id]
 
-        broker.record_news_alerts(news_risks)
+        if profile.use_news_exit:
+            broker.record_news_alerts(news_risks)
         snapshot = broker.mark_to_market(quotes)
         positions: dict[str, Position] = broker.get_positions()
 
@@ -824,7 +892,9 @@ class ArenaDaemon:
                 trailing_hit = ref_price < (pos.peak_price - stop_dist)
 
             nr = news_risks.get(sym)
-            news_hit = bool(nr is not None and nr.red_flag and last_day_ret <= -0.04)
+            news_hit = bool(
+                profile.use_news_exit and nr is not None and nr.red_flag and last_day_ret <= -0.04
+            )
 
             if trailing_hit or news_hit:
                 reason = "trailing_stop" if trailing_hit else "news_red_flag_drop"
@@ -886,7 +956,16 @@ class ArenaDaemon:
         )
 
         rebalanced = False
-        if should_rebalance:
+        rebalance_status = "not_due"
+        target_gross_exposure: float | None = None
+        if should_rebalance and skip_rebalance_due_to_macro and profile.uses_macro_budget:
+            rebalance_status = "skipped_missing_macro"
+            self.logger.warning(
+                "[%s] Skipping rebalance on %s due to missing macro data (policy=skip_rebalance).",
+                strategy_id,
+                as_of_date,
+            )
+        elif should_rebalance:
             positions = broker.get_positions()
             snapshot = broker.get_snapshot()
             sig_params = inspect.signature(strategy.compute_signals).parameters
@@ -895,6 +974,14 @@ class ArenaDaemon:
                 compute_kwargs["learner_state"] = learner.state
             if macro_panel is not None and "macro_panel" in sig_params:
                 compute_kwargs["macro_panel"] = macro_panel
+            if macro_eval is not None and "macro_snapshot" in sig_params:
+                compute_kwargs["macro_snapshot"] = macro_eval.snapshot
+            if (
+                profile.uses_macro_budget
+                and shared_macro_budget is not None
+                and "macro_budget_override" in sig_params
+            ):
+                compute_kwargs["macro_budget_override"] = float(shared_macro_budget)
             if gamma_profiles is not None and "gamma_profiles" in sig_params:
                 compute_kwargs["gamma_profiles"] = gamma_profiles
             if intraday_5m is not None and "intraday_5m" in sig_params:
@@ -905,7 +992,7 @@ class ArenaDaemon:
                 panel,
                 self.sector_map,
                 set(positions.keys()),
-                news_risks,
+                news_risks if profile.use_news_exit else None,
                 **compute_kwargs,
             )
 
@@ -916,6 +1003,7 @@ class ArenaDaemon:
             }
             for sym in target_weights:
                 assert_tradable_equity(sym, "EQUITY")
+            target_gross_exposure = float(sum(target_weights.values()))
 
             missing_quote_syms = [s for s in target_weights if s not in quotes]
             if missing_quote_syms:
@@ -923,8 +1011,17 @@ class ArenaDaemon:
                 quotes.update(extra_quotes)
 
             signal_map = {s.symbol: s for s in target.signals}
-            min_trade_dollars = max(15.0, 0.005 * snapshot.equity)
-            band_dollars = max(min_trade_dollars, strat_cfg.rebalance_band_pct * snapshot.equity)
+            min_trade_dollars = (
+                float(profile.min_trade_dollars_override)
+                if profile.min_trade_dollars_override is not None
+                else max(15.0, 0.005 * snapshot.equity)
+            )
+            eff_band_pct = (
+                float(profile.rebalance_band_override)
+                if profile.rebalance_band_override is not None
+                else float(strat_cfg.rebalance_band_pct)
+            )
+            band_dollars = max(min_trade_dollars, eff_band_pct * snapshot.equity)
 
             sell_orders: list[tuple[Order, float, str | None]] = []
             buy_orders: list[tuple[Order, float, str | None]] = []
@@ -1069,46 +1166,158 @@ class ArenaDaemon:
 
             broker.set_last_rebalance_date(as_of_date)
             rebalanced = True
+            rebalance_status = "rebalanced"
 
-        # 3. Final mark-to-market, learner persistence, and heartbeat
+        # 3. Final mark-to-market, learner persistence, audit snapshot, and heartbeat
         snapshot = broker.mark_to_market(quotes)
+        positions_after = broker.get_positions()
+        positions_value = float(sum(p.quantity * p.last_price for p in positions_after.values()))
+        nav = float(snapshot.equity)
+        cash = float(snapshot.cash)
+
         if learner is not None:
             try:
                 broker.save_learner_state(learner.state)
             except Exception as exc:
                 self.logger.warning("[%s] Failed saving learner state: %s", strategy_id, exc)
 
+        null_reasons: dict[str, str] = {}
+        if target_gross_exposure is None:
+            null_reasons["target_gross_exposure"] = (
+                "rebalance_skipped_missing_macro"
+                if rebalance_status == "skipped_missing_macro"
+                else "no_rebalance_this_cycle"
+            )
+
+        realized_gross_exposure: float | None = None
+        if nav > 0.0:
+            realized_gross_exposure = float(positions_value / nav)
+        else:
+            null_reasons["realized_gross_exposure"] = "non_positive_nav"
+
+        macro_budget_target: float | None = None
+        macro_regime: str | None = None
+        if not profile.uses_macro_budget:
+            null_reasons["macro_budget_target"] = "not_applicable_unscaled_strategy"
+            null_reasons["macro_regime"] = "not_applicable_unscaled_strategy"
+        elif macro_eval is None:
+            null_reasons["macro_budget_target"] = "macro_not_evaluated"
+            null_reasons["macro_regime"] = "macro_not_evaluated"
+        elif macro_eval.status == "MISSING_ALL":
+            null_reasons["macro_regime"] = "all_macro_symbols_missing"
+            if self.macro_missing_policy == "skip_rebalance":
+                null_reasons["macro_budget_target"] = "all_macro_symbols_missing_skip_rebalance"
+            else:
+                macro_budget_target = float(shared_macro_budget if shared_macro_budget is not None else 1.0)
+        else:
+            macro_regime = macro_eval.snapshot.regime
+            macro_budget_target = float(
+                shared_macro_budget if shared_macro_budget is not None else macro_eval.snapshot.risk_budget_mult
+            )
+
+        refs = broker.get_session_order_and_fill_refs(as_of_date)
+        if refs["missing_ref_price"]:
+            null_reasons["simulated_slippage_usd"] = "missing_order_ref_price"
+            null_reasons["simulated_total_cost_usd"] = "missing_order_ref_price"
+
+        snapshot_kind = "INTRADAY" if market_open else "EOD_FINAL"
+        data_status: dict[str, Any] = {
+            "macro_status": macro_eval.status if macro_eval is not None else "NOT_EVALUATED",
+            "macro_fallback_used": bool(macro_eval.fallback_used) if macro_eval is not None else False,
+            "macro_available_count": len(macro_eval.available_symbols) if macro_eval is not None else 0,
+            "macro_missing_symbols": list(macro_eval.missing_symbols) if macro_eval is not None else [],
+            "macro_policy": self.macro_missing_policy if profile.uses_macro_budget else "not_applicable",
+            "macro_note": macro_budget_note or (macro_eval.note if macro_eval is not None else "not_evaluated"),
+            "news_status": news_data_status if profile.use_news_exit else "disabled_for_control",
+            "gamma_status": gamma_data_status,
+            "intraday_status": intraday_data_status,
+            "rebalance_status": rebalance_status,
+            "force_rebalance": bool(force_rebalance),
+        }
+
+        snapshot_status = "disabled"
+        if persist_snapshot:
+            snapshot_status = broker.upsert_daily_audit_snapshot(
+                {
+                    "run_id": self.run_id,
+                    "run_mode": self.run_mode,
+                    "strategy_id": strategy_id,
+                    "session_date": as_of_date,
+                    "valuation_timestamp": now_iso,
+                    "snapshot_kind": snapshot_kind,
+                    "cutoff_policy": DAILY_SNAPSHOT_CUTOFF_POLICY,
+                    "git_commit": git_commit or _get_git_commit(),
+                    "config_hash": self.config_hashes.get(
+                        strategy_id,
+                        _compute_config_hash(
+                            strat_cfg,
+                            profile,
+                            self.run_mode,
+                            self.macro_missing_policy,
+                        ),
+                    ),
+                    "nav": nav,
+                    "cash": cash,
+                    "positions_value": positions_value,
+                    "target_gross_exposure": target_gross_exposure,
+                    "realized_gross_exposure": realized_gross_exposure,
+                    "macro_budget_target": macro_budget_target,
+                    "macro_regime": macro_regime,
+                    "simulated_slippage_usd": refs["simulated_slippage_usd"],
+                    "simulated_fees_usd": refs["simulated_fees_usd"],
+                    "simulated_total_cost_usd": refs["simulated_total_cost_usd"],
+                    "data_status": data_status,
+                    "null_reasons": null_reasons,
+                    "order_ids": refs["order_ids"],
+                    "fill_order_ids": refs["fill_order_ids"],
+                }
+            )
+
         hb_note = (
-            f"strategy={strategy_id} as_of={as_of_date} rebalanced={rebalanced} "
-            f"orders={len(fills_summary)} stops={len(stops_triggered)}"
+            f"run_id={self.run_id} strategy={strategy_id} as_of={as_of_date} "
+            f"rebalanced={rebalanced} rebal_status={rebalance_status} "
+            f"orders={len(fills_summary)} stops={len(stops_triggered)} snap={snapshot_status}"
         )
         broker.record_heartbeat(market_open=market_open, status="OK", note=hb_note)
 
         init_cap = float(strat_cfg.initial_capital)
-        return_pct = ((snapshot.equity / init_cap) - 1.0) if init_cap > 0.0 else 0.0
+        return_pct = ((nav / init_cap) - 1.0) if init_cap > 0.0 else 0.0
 
-        return {
+        result_entry: dict[str, Any] = {
             "strategy_id": strategy_id,
             "name": profile.name,
             "short_name": profile.short_name,
             "badge": profile.badge,
             "color": profile.color,
+            "is_control": bool(profile.is_control),
             "db_path": str(broker.db_path),
-            "equity": snapshot.equity,
-            "cash": snapshot.cash,
+            "equity": nav,
+            "cash": cash,
+            "positions_value": positions_value,
             "return_pct": return_pct,
             "drawdown_pct": snapshot.drawdown_pct,
             "gross_exposure": snapshot.gross_exposure,
+            "target_gross_exposure": target_gross_exposure,
+            "realized_gross_exposure": realized_gross_exposure,
+            "macro_budget_target": macro_budget_target,
             "positions_count": snapshot.positions_count,
             "rebalanced": rebalanced,
+            "rebalance_status": rebalance_status,
+            "snapshot_status": snapshot_status,
+            "snapshot_kind": snapshot_kind,
             "orders_executed": len(fills_summary),
             "fills": fills_summary,
             "stops_triggered": stops_triggered,
             "last_rebalance_date": broker.get_last_rebalance_date(),
         }
+        if strategy_id in CONTROL_DELIBERATE_DIFFS_VS_ACTIVE:
+            result_entry["deliberate_diffs_vs_active"] = list(
+                CONTROL_DELIBERATE_DIFFS_VS_ACTIVE[strategy_id]
+            )
+        return result_entry
 
     def run_once(self, force_rebalance: bool = False) -> dict[str, Any]:
-        """Fetch market data once and execute one cycle across all 6 arena strategies."""
+        """Fetch market data once and execute one cycle across active strategies (and optional controls)."""
         from quantbot.calendar_us import is_market_open, last_trading_day, ny_now
 
         now = ny_now()
@@ -1116,6 +1325,7 @@ class ArenaDaemon:
         ltd = last_trading_day(now.date())
         as_of_date = ltd.isoformat() if isinstance(ltd, date) else str(ltd)
         now_iso = _utc_now_iso()
+        git_commit = _get_git_commit()
 
         universe_symbols = list(self.sector_map.keys())
         panel = _call_fetch_universe_panel(self.provider, universe_symbols, refresh=False)
@@ -1129,15 +1339,42 @@ class ArenaDaemon:
             assert_tradable_equity(sym, "EQUITY")
 
         quotes: dict[str, Quote] = self.provider.fetch_live_quotes(candidate_symbols)
-        news_risks: dict[str, NewsRiskSummary] = self.news_analyzer.fetch_batch_news_risk(
-            candidate_symbols
-        )
+        try:
+            news_risks: dict[str, NewsRiskSummary] = self.news_analyzer.fetch_batch_news_risk(
+                candidate_symbols
+            )
+            news_data_status = "ok" if news_risks else "empty"
+        except Exception as exc:
+            self.logger.warning("News batch fetch failed (%s); continuing with empty news map.", exc)
+            news_risks = {}
+            news_data_status = "fetch_error"
 
+        macro_fetch_error: str | None = None
         try:
             macro_panel = self.macro_provider.fetch_macro_panel()
         except Exception as exc:
-            self.logger.warning("Macro panel fetch failed (%s); using neutral macro fallback.", exc)
+            self.logger.warning("Macro panel fetch failed (%s); recording missing macro status.", exc)
             macro_panel = {}
+            macro_fetch_error = str(exc)[:200]
+
+        macro_eval = evaluate_macro_regime_with_status(macro_panel, as_of_date)
+        if macro_eval.status == "MISSING_ALL":
+            if self.macro_missing_policy == "skip_rebalance":
+                shared_macro_budget: float | None = None
+                skip_rebalance_due_to_macro = True
+                macro_budget_note = (
+                    f"MISSING_ALL -> skip_rebalance (no synthetic budget applied; fetch_err={macro_fetch_error or 'none'})"
+                )
+            else:
+                shared_macro_budget = 1.0
+                skip_rebalance_due_to_macro = False
+                macro_budget_note = (
+                    f"MISSING_ALL -> neutral_fallback (budget=1.0 explicitly flagged; fetch_err={macro_fetch_error or 'none'})"
+                )
+        else:
+            shared_macro_budget = float(macro_eval.snapshot.risk_budget_mult)
+            skip_rebalance_due_to_macro = False
+            macro_budget_note = macro_eval.note
 
         intel_candidates = list(dict.fromkeys([*sorted(all_held), *candidate_symbols]))[:18]
         spot_map: dict[str, float] = {}
@@ -1151,11 +1388,13 @@ class ArenaDaemon:
                 intel_candidates,
                 spot_map=spot_map,
             )
+            gamma_data_status = "ok" if gamma_profiles else "empty"
         except NonEquityInstrumentError:
             raise
         except Exception as exc:
             self.logger.warning("Gamma batch fetch failed (%s); continuing without live gamma.", exc)
             gamma_profiles = {}
+            gamma_data_status = "fetch_error"
 
         intraday_5m: dict[str, pd.DataFrame] = {}
         for sym in intel_candidates[:12]:
@@ -1167,9 +1406,10 @@ class ArenaDaemon:
                 raise
             except Exception:
                 continue
+        intraday_data_status = "ok" if intraday_5m else "empty"
 
         per_strategy: dict[str, dict[str, Any]] = {}
-        for sid in STRATEGY_PROFILES:
+        for sid in self.profiles:
             per_strategy[sid] = self._run_strategy_cycle(
                 strategy_id=sid,
                 panel=panel,
@@ -1182,6 +1422,15 @@ class ArenaDaemon:
                 macro_panel=macro_panel,
                 gamma_profiles=gamma_profiles,
                 intraday_5m=intraday_5m,
+                macro_eval=macro_eval,
+                shared_macro_budget=shared_macro_budget,
+                macro_budget_note=macro_budget_note,
+                skip_rebalance_due_to_macro=skip_rebalance_due_to_macro,
+                git_commit=git_commit,
+                news_data_status=news_data_status,
+                gamma_data_status=gamma_data_status,
+                intraday_data_status=intraday_data_status,
+                persist_snapshot=True,
             )
 
         held_after: set[str] = set()
@@ -1215,21 +1464,32 @@ class ArenaDaemon:
         leader_top = leaderboard[0] if leaderboard else None
         if leader_top is not None:
             self.logger.info(
-                "Arena cycle done (%s): #1 %s equity=$%.2f (%+.2f%%) macro=%s ram=%.1fMB",
+                "Arena cycle done (%s, run_id=%s): #1 %s equity=$%.2f (%+.2f%%) macro=%s/%s ram=%.1fMB",
                 as_of_date,
+                self.run_id,
                 leader_top["short_name"],
                 leader_top["equity"],
                 leader_top["return_pct"] * 100.0,
                 quant_intel["macro"]["regime"],
+                macro_eval.status,
                 ram_mb,
             )
 
         return {
             "timestamp": now_iso,
             "as_of_date": as_of_date,
+            "run_id": self.run_id,
+            "run_mode": self.run_mode,
+            "include_controls": self.include_controls,
+            "cutoff_policy": DAILY_SNAPSHOT_CUTOFF_POLICY,
+            "snapshot_kind": "INTRADAY" if market_open else "EOD_FINAL",
+            "macro_missing_policy": self.macro_missing_policy,
+            "macro_status": macro_eval.status,
+            "macro_fallback_used": bool(macro_eval.fallback_used),
+            "shared_macro_budget": shared_macro_budget,
             "market_open": market_open,
             "ram_mb": ram_mb,
-            "macro_regime": quant_intel["macro"]["regime"],
+            "macro_regime": None if macro_eval.status == "MISSING_ALL" else quant_intel["macro"]["regime"],
             "intel_symbols_count": len(quant_intel["symbols"]),
             "news_red_flags": [sym for sym, nr in news_risks.items() if nr.red_flag],
             "leaderboard": leaderboard,
@@ -1288,24 +1548,21 @@ class ArenaDaemon:
         self.logger.info("ArenaDaemon stopped cleanly after %d cycle(s).", cycles)
 
 
-def get_arena_live_status(config: StrategyConfig) -> dict[str, Any]:
-    """Read live SQLite paper-trading status across all 6 arena brokers and sort leaderboard."""
+def get_arena_live_status(
+    config: StrategyConfig,
+    *,
+    include_controls: bool = False,
+    include_snapshots: bool = False,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Read live SQLite paper-trading status across arena brokers (and optional EW controls/snapshots)."""
     initial_capital = float(config.initial_capital)
     strategies_status: dict[str, dict[str, Any]] = {}
     entries: list[dict[str, Any]] = []
+    profiles = get_strategy_profiles(include_controls=include_controls)
 
-    for sid, profile in STRATEGY_PROFILES.items():
-        strat_cfg = replace(
-            config,
-            paper_db_path=strategy_db_path(config, sid),
-            top_k=profile.top_k,
-            rebalance_every_n_days=profile.rebalance_days,
-            stop_loss_min_pct=(
-                profile.stop_loss_pct
-                if profile.use_stop_loss
-                else config.stop_loss_min_pct
-            ),
-        )
+    for sid, profile in profiles.items():
+        strat_cfg = effective_strategy_config(config, sid)
         broker = LocalPaperBroker(strat_cfg, sector_map=SECTOR_MAP)
         snapshot = broker.get_snapshot()
         positions = broker.get_positions()
@@ -1318,12 +1575,13 @@ def get_arena_live_status(config: StrategyConfig) -> dict[str, Any]:
         fills_list = [asdict(fill) for fill in recent_fills]
         history_list = [asdict(pt) for pt in equity_history]
 
-        summary = {
+        summary: dict[str, Any] = {
             "strategy_id": sid,
             "name": profile.name,
             "short_name": profile.short_name,
             "badge": profile.badge,
             "color": profile.color,
+            "is_control": bool(profile.is_control),
             "db_path": str(broker.db_path),
             "equity": float(snapshot.equity),
             "cash": float(snapshot.cash),
@@ -1337,6 +1595,14 @@ def get_arena_live_status(config: StrategyConfig) -> dict[str, Any]:
             "equity_history": history_list,
             "profile": asdict(profile),
         }
+        if include_snapshots:
+            summary["daily_audit_snapshots"] = broker.get_daily_audit_snapshots(
+                run_id=run_id, limit=100
+            )
+        if sid in CONTROL_DELIBERATE_DIFFS_VS_ACTIVE:
+            summary["deliberate_diffs_vs_active"] = list(
+                CONTROL_DELIBERATE_DIFFS_VS_ACTIVE[sid]
+            )
         strategies_status[sid] = summary
         entries.append(summary)
 
@@ -1347,9 +1613,13 @@ def get_arena_live_status(config: StrategyConfig) -> dict[str, Any]:
         ranked["rank"] = rank_idx
         leaderboard.append(ranked)
 
-    return {
+    payload: dict[str, Any] = {
         "generated_at": _utc_now_iso(),
         "initial_capital": initial_capital,
+        "include_controls": bool(include_controls),
         "leaderboard": leaderboard,
         "strategies": strategies_status,
     }
+    if include_snapshots:
+        payload["snapshots_run_id_filter"] = run_id
+    return payload

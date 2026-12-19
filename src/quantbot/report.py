@@ -525,6 +525,14 @@ def _normalize_metrics_payload(raw: dict[str, Any], config: StrategyConfig) -> d
     if isinstance(dd_src, dict) and dd_src:
         _, strat_dd = _extract_series_pair(dd_src.get("strategy") or dd_src.get("base"))
         _, bench_dd = _extract_series_pair(dd_src.get("benchmark") or dd_src.get("sp500"))
+    if not strat_dd and isinstance(curves, dict):
+        base_curve_obj = curves.get("base") or curves.get("strategy")
+        if isinstance(base_curve_obj, dict) and isinstance(base_curve_obj.get("drawdown"), list):
+            strat_dd = [float(v) for v in base_curve_obj["drawdown"] if v is not None]
+    if not bench_dd and isinstance(curves, dict):
+        bench_curve_obj = curves.get("benchmark_sp500") or curves.get("benchmark") or curves.get("sp500")
+        if isinstance(bench_curve_obj, dict) and isinstance(bench_curve_obj.get("drawdown"), list):
+            bench_dd = [float(v) for v in bench_curve_obj["drawdown"] if v is not None]
     if not strat_dd and base_eq:
         strat_dd = _compute_drawdown_series(base_eq)
     if not bench_dd and bench_eq:
@@ -552,8 +560,16 @@ def _normalize_metrics_payload(raw: dict[str, Any], config: StrategyConfig) -> d
         "stress_eq": stress_eq,
         "strat_dd": strat_dd,
         "bench_dd": bench_dd,
-        "strat_annual": {str(k): float(v) for k, v in strat_annual.items()},
-        "bench_annual": {str(k): float(v) for k, v in bench_annual.items()},
+        "strat_annual": {
+            str(k): float(v)
+            for k, v in strat_annual.items()
+            if v is not None and math.isfinite(float(v))
+        },
+        "bench_annual": {
+            str(k): float(v)
+            for k, v in bench_annual.items()
+            if v is not None and math.isfinite(float(v))
+        },
     }
 
 
@@ -676,7 +692,7 @@ def _render_arena_card_html(config: StrategyConfig) -> str:
             f"<td class='mono'>{_fmt_num(m.get('calmar'))}</td>"
             f"<td class='mono'>{_fmt_pct(r22)}</td>"
             f"<td class='mono'>{_fmt_pct(r24)}</td>"
-            f"<td class='mono'>{int(m.get('total_trades', 0) or 0)}</td>"
+            f"<td class='mono'>{'—' if m.get('total_trades') is None else int(m.get('total_trades'))}</td>"
             "</tr>"
         )
 
@@ -944,7 +960,7 @@ def generate_html_report(
                 f"<td class='mono neg'>{_fmt_pct(r.get('max_drawdown'))}</td>"
                 f"<td class='mono'>{_fmt_num(r.get('calmar'))}</td>"
                 f"<td class='mono'>{_fmt_pct(r.get('annual_turnover'))}</td>"
-                f"<td class='mono'>{int(r.get('total_trades', 0) or 0)}</td>"
+                f"<td class='mono'>{'—' if r.get('total_trades') is None else int(r.get('total_trades'))}</td>"
                 f"<td class='mono'>{_fmt_pct(r.get('win_rate'))}</td>"
                 "</tr>"
             )

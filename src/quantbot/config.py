@@ -65,6 +65,15 @@ ETF_DENYLIST: frozenset[str] = frozenset(
 BENCHMARK_SYMBOL: str = "^GSPC"
 TARGET_HURDLE_CAGR: float = 0.10
 
+# US equity regulatory sell fees (canonical source shared by backtest and local paper broker)
+TAF_FEE_PER_SHARE: float = 0.000166
+SEC_FEE_PER_DOLLAR: float = 0.0000278
+
+
+def compute_sell_reg_fee(quantity: float, fill_price: float) -> float:
+    """Compute US regulatory TAF + SEC sell fee for a filled equity sell execution."""
+    return float(quantity * TAF_FEE_PER_SHARE + quantity * fill_price * SEC_FEE_PER_DOLLAR)
+
 UNIVERSE_STOCKS: tuple[UniverseStock, ...] = (
     # Technology (10)
     UniverseStock("AAPL", "Technology"),

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from quantbot.config import StrategyConfig, assert_tradable_equity
-from quantbot.macro import evaluate_macro_regime
+from quantbot.macro import MacroSnapshot, evaluate_macro_regime
 from quantbot.microstructure import (
     GammaProfile,
     compute_orderflow_metrics,
@@ -23,6 +23,7 @@ from quantbot.strategy import (
     _centered_percentile_rank,
     _get_column,
     _slice_as_of,
+    project_constrained_weights as _project_constrained_weights,
 )
 
 
@@ -41,6 +42,11 @@ class StrategyProfile:
     use_stop_loss: bool
     use_learner: bool
     color: str
+    is_control: bool = False
+    uses_macro_budget: bool = False
+    use_news_exit: bool = True
+    min_trade_dollars_override: float | None = None
+    rebalance_band_override: float | None = None
 
 
 STRATEGY_PROFILES: dict[str, StrategyProfile] = {
@@ -140,76 +146,111 @@ STRATEGY_PROFILES: dict[str, StrategyProfile] = {
         use_stop_loss=True,
         use_learner=False,
         color="#06b6d4",
+        uses_macro_budget=True,
     ),
 }
 
 
-def _project_constrained_weights(
-    raw_weights: dict[str, float],
-    sector_map: dict[str, str],
-    max_single: float,
-    max_sector: float,
-) -> dict[str, float]:
-    """Project positive weights onto single-stock, sector, and sum<=1.0 constraints."""
-    if not raw_weights:
-        return {}
+CONTROL_STRATEGY_PROFILES: dict[str, StrategyProfile] = {
+    "ew_universe_unscaled": StrategyProfile(
+        strategy_id="ew_universe_unscaled",
+        name="Control A: Equal-Weight Universe (Unscaled)",
+        short_name="EW Univ (100%)",
+        badge="Control A",
+        description=(
+            "Cartera equiponderada sobre el universo elegible de acciones individuales "
+            "sin escalado macro (100% objetivo invertido; distinto de equal_weight_15)."
+        ),
+        top_k=0,
+        rebalance_days=21,
+        stop_loss_pct=0.0,
+        use_stop_loss=False,
+        use_learner=False,
+        color="#94a3b8",
+        is_control=True,
+        uses_macro_budget=False,
+        use_news_exit=False,
+        min_trade_dollars_override=1.0,
+        rebalance_band_override=0.0,
+    ),
+    "ew_universe_macro_scaled": StrategyProfile(
+        strategy_id="ew_universe_macro_scaled",
+        name="Control B: Equal-Weight Universe (Macro Scaled)",
+        short_name="EW Univ (Macro)",
+        badge="Control B",
+        description=(
+            "Cartera equiponderada sobre el mismo universo elegible que Control A, "
+            "escalada con el mismo presupuesto de riesgo macro que macro_orderflow_gamma "
+            "(el resto queda en efectivo; distinto de equal_weight_15)."
+        ),
+        top_k=0,
+        rebalance_days=21,
+        stop_loss_pct=0.0,
+        use_stop_loss=False,
+        use_learner=False,
+        color="#38bdf8",
+        is_control=True,
+        uses_macro_budget=True,
+        use_news_exit=False,
+        min_trade_dollars_override=1.0,
+        rebalance_band_override=0.0,
+    ),
+}
 
-    syms = list(raw_weights.keys())
-    w = np.array([max(0.0, float(raw_weights[s])) for s in syms], dtype=float)
-    total = float(w.sum())
-    if total <= 0.0:
-        return {}
-    w /= total
 
-    sectors = [sector_map.get(s, "Unknown") for s in syms]
-    unique_sectors = set(sectors)
+def get_strategy_profiles(include_controls: bool = False) -> dict[str, StrategyProfile]:
+    """Return active strategy profiles, optionally appending prospective EW controls."""
+    if include_controls:
+        return {**STRATEGY_PROFILES, **CONTROL_STRATEGY_PROFILES}
+    return dict(STRATEGY_PROFILES)
 
-    for _ in range(30):
-        w = np.minimum(w, max_single)
-        for sec in unique_sectors:
-            mask = np.array([s == sec for s in sectors], dtype=bool)
-            sec_sum = float(w[mask].sum())
-            if sec_sum > max_sector and sec_sum > 0.0:
-                w[mask] *= max_sector / sec_sum
 
-        total = float(w.sum())
-        if total > 1.0:
-            w /= total
-        elif total < 1.0 - 1e-9:
-            slack = 1.0 - total
-            sec_sums = {
-                sec: float(sum(w[i] for i, s in enumerate(sectors) if s == sec))
-                for sec in unique_sectors
-            }
-            headroom = np.array(
-                [
-                    max(
-                        0.0,
-                        min(
-                            max_single - w[i],
-                            max_sector - sec_sums[sectors[i]],
-                        ),
-                    )
-                    for i in range(len(syms))
-                ],
-                dtype=float,
-            )
-            hr_sum = float(headroom.sum())
-            if hr_sum <= 1e-12:
-                break
-            w += headroom * min(1.0, slack / hr_sum)
+def compute_equal_weight_eligible_weights(
+    as_of_date: pd.Timestamp | str,
+    panel: dict[str, pd.DataFrame],
+    *,
+    min_price: float = 5.0,
+    target_gross: float = 1.0,
+    exact_date_only: bool = False,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute equal weights across eligible individual equities leaving (1 - gross) in cash."""
+    for sym in panel:
+        assert_tradable_equity(sym)
 
-    w = np.minimum(w, max_single)
-    for sec in unique_sectors:
-        mask = np.array([s == sec for s in sectors], dtype=bool)
-        sec_sum = float(w[mask].sum())
-        if sec_sum > max_sector and sec_sum > 0.0:
-            w[mask] *= max_sector / sec_sum
-    total = float(w.sum())
-    if total > 1.0:
-        w /= total
+    as_of_ts = pd.Timestamp(as_of_date)
+    eligible_closes: dict[str, float] = {}
 
-    return {syms[i]: float(w[i]) for i in range(len(syms)) if w[i] > 1e-9}
+    for sym in sorted(panel.keys()):
+        df = panel[sym]
+        if df is None or df.empty:
+            continue
+
+        close_px: float | None = None
+        if exact_date_only:
+            if as_of_ts in df.index:
+                raw_val = _get_column(df, "close").loc[as_of_ts]
+                if isinstance(raw_val, pd.Series):
+                    raw_val = raw_val.iloc[-1]
+                fval = float(raw_val)
+                if np.isfinite(fval) and fval > 0.0:
+                    close_px = fval
+        else:
+            df_slice = _slice_as_of(df, as_of_ts)
+            if not df_slice.empty:
+                close_s = _get_column(df_slice, "close").astype(float)
+                close_s = close_s[np.isfinite(close_s.to_numpy(dtype=float)) & (close_s > 0.0)]
+                if not close_s.empty:
+                    close_px = float(close_s.iloc[-1])
+
+        if close_px is not None and close_px >= float(min_price):
+            eligible_closes[sym] = float(close_px)
+
+    eff_gross = min(1.0, max(0.0, float(target_gross)))
+    if not eligible_closes or eff_gross <= 0.0:
+        return {}, eligible_closes
+
+    weight = eff_gross / float(len(eligible_closes))
+    return {sym: float(weight) for sym in eligible_closes}, eligible_closes
 
 
 def _compute_common_metrics(
@@ -856,6 +897,94 @@ class EqualWeight15Strategy:
         )
 
 
+class EqualWeightUniverseControlStrategy:
+    """Prospective control portfolio: equal-weight across all eligible individual equities."""
+
+    def __init__(
+        self,
+        config: StrategyConfig | None = None,
+        *,
+        use_macro_budget: bool = False,
+    ) -> None:
+        self.config: StrategyConfig = config if config is not None else StrategyConfig()
+        self.use_macro_budget: bool = bool(use_macro_budget)
+
+    def compute_signals(
+        self,
+        as_of_date: pd.Timestamp | str,
+        panel: dict[str, pd.DataFrame],
+        sector_map: dict[str, str],
+        current_holdings: set[str] | None = None,
+        news_risks: dict[str, NewsRiskSummary] | None = None,
+        learner_state: LearnerState | None = None,
+        macro_panel: dict[str, pd.Series] | None = None,
+        macro_snapshot: MacroSnapshot | None = None,
+        macro_budget_override: float | None = None,
+    ) -> TargetPortfolio:
+        del news_risks, learner_state  # Controls never filter on RSS news or learner state
+        holdings = current_holdings if current_holdings is not None else set()
+        as_of_str = pd.Timestamp(as_of_date).strftime("%Y-%m-%d")
+
+        if not self.use_macro_budget:
+            target_gross = 1.0
+        elif macro_budget_override is not None:
+            target_gross = float(macro_budget_override)
+        elif macro_snapshot is not None:
+            target_gross = float(macro_snapshot.risk_budget_mult)
+        elif macro_panel is not None:
+            target_gross = float(evaluate_macro_regime(macro_panel, as_of_date).risk_budget_mult)
+        else:
+            target_gross = 1.0
+
+        weights, eligible_closes = compute_equal_weight_eligible_weights(
+            as_of_date=as_of_date,
+            panel=panel,
+            min_price=self.config.min_price,
+            target_gross=target_gross,
+            exact_date_only=False,
+        )
+        if not eligible_closes:
+            return _empty_portfolio(as_of_str)
+
+        signals: list[StockSignal] = []
+        for rank_idx, (sym, close_px) in enumerate(eligible_closes.items(), start=1):
+            if sym in weights:
+                reason = "SELECTED_HOLD" if sym in holdings else "SELECTED_NEW"
+            elif target_gross <= 0.0:
+                reason = "ZERO_MACRO_BUDGET"
+            else:
+                reason = "UNSELECTED"
+            signals.append(
+                StockSignal(
+                    symbol=sym,
+                    sector=sector_map.get(sym, "Unknown"),
+                    date=as_of_str,
+                    composite_score=0.0,
+                    mom_score=0.0,
+                    trend_score=0.0,
+                    stability_score=0.0,
+                    timing_score=0.0,
+                    news_adjustment=0.0,
+                    annualized_vol=0.0,
+                    atr_20=0.0,
+                    close=float(close_px),
+                    above_sma100=True,
+                    eligible=True,
+                    rank=rank_idx,
+                    reason=reason,
+                )
+            )
+
+        return TargetPortfolio(
+            date=as_of_str,
+            regime_breadth=1.0,
+            gross_exposure=float(sum(weights.values())),
+            weights=weights,
+            signals=signals,
+            blocked_by_news=[],
+        )
+
+
 class MacroOrderflowGammaStrategy:
     """Institutional strategy combining causal macro regime, orderflow, S/R pivots, and live GEX."""
 
@@ -871,6 +1000,8 @@ class MacroOrderflowGammaStrategy:
         news_risks: dict[str, NewsRiskSummary] | None = None,
         learner_state: LearnerState | None = None,
         macro_panel: dict[str, pd.Series] | None = None,
+        macro_snapshot: MacroSnapshot | None = None,
+        macro_budget_override: float | None = None,
         gamma_profiles: dict[str, GammaProfile] | None = None,
         intraday_5m: dict[str, pd.DataFrame] | None = None,
     ) -> TargetPortfolio:
@@ -886,13 +1017,19 @@ class MacroOrderflowGammaStrategy:
         if not metrics_rows:
             return _empty_portfolio(as_of_str)
 
-        if macro_panel is not None:
+        if macro_snapshot is not None:
+            risk_budget_mult = float(macro_snapshot.risk_budget_mult)
+            sector_tilts = dict(macro_snapshot.sector_tilts)
+        elif macro_panel is not None:
             macro_snap = evaluate_macro_regime(macro_panel, as_of_date)
             risk_budget_mult = float(macro_snap.risk_budget_mult)
             sector_tilts = dict(macro_snap.sector_tilts)
         else:
             risk_budget_mult = 1.0
             sector_tilts = {}
+
+        if macro_budget_override is not None:
+            risk_budget_mult = float(macro_budget_override)
 
         as_of_ts = pd.Timestamp(as_of_date)
         intra_map = intraday_5m or {}
@@ -1040,12 +1177,17 @@ def create_strategy(strategy_id: str, config: StrategyConfig | None = None) -> A
         return EqualWeight15Strategy(cfg)
     if strategy_id == "macro_orderflow_gamma":
         return MacroOrderflowGammaStrategy(cfg)
+    if strategy_id == "ew_universe_unscaled":
+        return EqualWeightUniverseControlStrategy(cfg, use_macro_budget=False)
+    if strategy_id == "ew_universe_macro_scaled":
+        return EqualWeightUniverseControlStrategy(cfg, use_macro_budget=True)
     raise ValueError(f"Unknown strategy_id: {strategy_id!r}")
 
 
 def strategy_db_path(config: StrategyConfig, strategy_id: str) -> Path:
     """Return the SQLite paper-trading database path for a given strategy_id."""
-    if strategy_id not in STRATEGY_PROFILES:
+    all_profiles = get_strategy_profiles(include_controls=True)
+    if strategy_id not in all_profiles:
         raise ValueError(f"Unknown strategy_id: {strategy_id!r}")
     if strategy_id == "hybrid_alpha":
         return config.paper_db_path

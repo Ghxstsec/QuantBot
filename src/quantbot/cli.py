@@ -164,7 +164,13 @@ def _cmd_arena_backtest(args: argparse.Namespace, config: StrategyConfig) -> int
 def _cmd_arena_run(args: argparse.Namespace, config: StrategyConfig) -> int:
     from quantbot.arena import ArenaDaemon
 
-    daemon = ArenaDaemon(config)
+    daemon = ArenaDaemon(
+        config,
+        include_controls=args.include_ew_controls,
+        run_id=args.run_id,
+        run_mode=args.run_mode,
+        macro_missing_policy=args.macro_missing_policy,
+    )
     summary = daemon.run_once(force_rebalance=args.force_rebalance)
     print(json.dumps(_to_serializable(summary), indent=2, default=str))
     return 0
@@ -173,15 +179,26 @@ def _cmd_arena_run(args: argparse.Namespace, config: StrategyConfig) -> int:
 def _cmd_arena_daemon(args: argparse.Namespace, config: StrategyConfig) -> int:
     from quantbot.arena import ArenaDaemon
 
-    daemon = ArenaDaemon(config)
+    daemon = ArenaDaemon(
+        config,
+        include_controls=args.include_ew_controls,
+        run_id=args.run_id,
+        run_mode=args.run_mode,
+        macro_missing_policy=args.macro_missing_policy,
+    )
     daemon.run_forever(poll_seconds=args.poll_seconds, max_cycles=args.cycles)
     return 0
 
 
-def _cmd_arena_status(_args: argparse.Namespace, config: StrategyConfig) -> int:
+def _cmd_arena_status(args: argparse.Namespace, config: StrategyConfig) -> int:
     from quantbot.arena import get_arena_live_status
 
-    status = get_arena_live_status(config)
+    status = get_arena_live_status(
+        config,
+        include_controls=args.include_ew_controls,
+        include_snapshots=args.snapshots,
+        run_id=args.run_id,
+    )
     print(json.dumps(_to_serializable(status), indent=2, default=str))
     return 0
 
@@ -439,14 +456,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_abt = sub.add_parser("arena-backtest", parents=[common], help="Run 5-strategy arena backtest and regenerate HTML report")
     p_abt.add_argument("--refresh", action="store_true", help="Refresh cached market data")
 
-    p_aro = sub.add_parser("arena-run", parents=[common], help="Execute one live paper-trading cycle across all 5 arena strategies")
+    p_aro = sub.add_parser("arena-run", parents=[common], help="Execute one live paper-trading cycle across arena strategies")
     p_aro.add_argument("--force-rebalance", action="store_true", help="Force immediate rebalance across arena strategies")
+    p_aro.add_argument("--include-ew-controls", action="store_true", help="Opt-in Controls A (EW unscaled) and B (EW macro-scaled)")
+    p_aro.add_argument("--run-id", type=str, default=None, help="Explicit run identifier isolating pilot/formal audit snapshots")
+    p_aro.add_argument("--run-mode", choices=("pilot", "formal"), default="pilot", help="Snapshot mode label: pilot or formal")
+    p_aro.add_argument(
+        "--macro-missing-policy",
+        choices=("neutral_fallback", "skip_rebalance"),
+        default="neutral_fallback",
+        help="Explicit policy when all macro series are missing",
+    )
 
-    p_adm = sub.add_parser("arena-daemon", parents=[common], help="Run 24/7 autonomous 5-strategy arena paper-trading daemon")
+    p_adm = sub.add_parser("arena-daemon", parents=[common], help="Run 24/7 autonomous arena paper-trading daemon")
     p_adm.add_argument("--poll-seconds", type=int, default=300, help="Polling interval while market open")
     p_adm.add_argument("--cycles", type=int, default=None, help="Optional maximum number of cycles")
+    p_adm.add_argument("--include-ew-controls", action="store_true", help="Opt-in Controls A (EW unscaled) and B (EW macro-scaled)")
+    p_adm.add_argument("--run-id", type=str, default=None, help="Explicit run identifier isolating pilot/formal audit snapshots")
+    p_adm.add_argument("--run-mode", choices=("pilot", "formal"), default="pilot", help="Snapshot mode label: pilot or formal")
+    p_adm.add_argument(
+        "--macro-missing-policy",
+        choices=("neutral_fallback", "skip_rebalance"),
+        default="neutral_fallback",
+        help="Explicit policy when all macro series are missing",
+    )
 
-    sub.add_parser("arena-status", parents=[common], help="Show live paper-trading status for all arena strategies")
+    p_ast = sub.add_parser("arena-status", parents=[common], help="Show live paper-trading status for arena strategies")
+    p_ast.add_argument("--include-ew-controls", action="store_true", help="Include Controls A and B")
+    p_ast.add_argument("--snapshots", action="store_true", help="Include daily_audit_snapshots records per portfolio")
+    p_ast.add_argument("--run-id", type=str, default=None, help="Filter snapshots by run_id")
+    p_ast.add_argument("--run-mode", choices=("pilot", "formal"), default="pilot", help="Accepted for symmetry with arena-run/arena-daemon")
+    p_ast.add_argument(
+        "--macro-missing-policy",
+        choices=("neutral_fallback", "skip_rebalance"),
+        default="neutral_fallback",
+        help="Accepted for symmetry with arena-run/arena-daemon",
+    )
 
     p_qi = sub.add_parser(
         "quant-intel",

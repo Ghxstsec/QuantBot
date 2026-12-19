@@ -21,6 +21,7 @@ FACTOR_BOUNDS: tuple[tuple[float, float], ...] = (
     (0.02, 0.12),
 )
 STOP_BOUNDS: tuple[float, float] = (0.22, 0.30)
+STOP_EXIT_REASONS: tuple[str, ...] = ("STOP_LOSS", "TRAILING_STOP")
 
 
 def _utc_now_iso() -> str:
@@ -35,48 +36,31 @@ def _parse_iso_date(date_str: str) -> date | None:
 
 
 def _get_column(df: pd.DataFrame, name: str) -> pd.Series:
-    """Retrieve OHLCV column case-insensitively without mutating input DataFrame."""
-    if name in df.columns:
-        return df[name]
-    lower_map = {str(c).lower(): c for c in df.columns}
-    if name.lower() in lower_map:
-        return df[lower_map[name.lower()]]
-    raise KeyError(f"Missing required column '{name}' in DataFrame columns {list(df.columns)}")
+    """Delegate OHLCV column lookup to canonical helper in quantbot.strategy."""
+    from quantbot.strategy import _get_column as _strategy_get_column
+
+    return _strategy_get_column(df, name)
 
 
 def _align_ts(idx: pd.DatetimeIndex, ts: pd.Timestamp) -> pd.Timestamp:
-    if idx.tz is not None and ts.tzinfo is None:
-        return ts.tz_localize(idx.tz)
-    if idx.tz is None and ts.tzinfo is not None:
-        return ts.tz_localize(None)
-    return ts
+    """Delegate timezone alignment to canonical helper in quantbot.strategy."""
+    from quantbot.strategy import _align_ts as _strategy_align_ts
+
+    return _strategy_align_ts(idx, ts)
 
 
 def _slice_as_of(df: pd.DataFrame, as_of_ts: pd.Timestamp) -> pd.DataFrame:
-    """Strictly truncate DataFrame to rows with index <= as_of_ts (zero look-ahead)."""
-    if df.empty:
-        return df
-    idx = df.index
-    if not isinstance(idx, pd.DatetimeIndex):
-        idx = pd.DatetimeIndex(idx)
-        df = df.copy()
-        df.index = idx
-    as_of_cmp = _align_ts(idx, as_of_ts)
-    if idx.is_monotonic_increasing:
-        pos = int(idx.searchsorted(as_of_cmp, side="right"))
-        return df.iloc[:pos]
-    return df.loc[idx <= as_of_cmp]
+    """Delegate causal <= as_of_ts truncation to canonical helper in quantbot.strategy."""
+    from quantbot.strategy import _slice_as_of as _strategy_slice_as_of
+
+    return _strategy_slice_as_of(df, as_of_ts)
 
 
 def _centered_percentile_rank(values: list[float]) -> list[float]:
-    """Map raw factor scores into centered cross-sectional ranks in [-1.0, 1.0]."""
-    n = len(values)
-    if n <= 1:
-        return [0.0] * n
-    s = pd.Series(values, dtype=float)
-    ranks = s.rank(method="average", ascending=True)
-    pct = (ranks - 1.0) / float(n - 1)
-    return (2.0 * pct - 1.0).tolist()
+    """Delegate cross-sectional ranking to canonical helper in quantbot.strategy."""
+    from quantbot.strategy import _centered_percentile_rank as _strategy_rank
+
+    return _strategy_rank(values)
 
 
 def _project_factor_weights(weights: np.ndarray) -> tuple[float, float, float, float]:
@@ -114,66 +98,24 @@ def _compute_raw_factors_at(
     min_dollar_vol_20d: float,
     min_history_days: int,
 ) -> tuple[float, float, float, float, float] | None:
-    """Compute (mom_raw, trend_raw, stability_raw, timing_raw, current_close) causally."""
-    if df_slice.empty or len(df_slice) < min_history_days:
+    """Compute (mom_raw, trend_raw, stability_raw, timing_raw, current_close) via canonical strategy helper."""
+    from quantbot.strategy import compute_hybrid_raw_factors
+
+    factors = compute_hybrid_raw_factors(
+        df_slice=df_slice,
+        min_price=min_price,
+        min_dollar_vol_20d=min_dollar_vol_20d,
+        min_history_days=min_history_days,
+    )
+    if factors is None:
         return None
-
-    close_s = _get_column(df_slice, "close").astype(float)
-    vol_s = _get_column(df_slice, "volume").astype(float)
-    close = close_s.to_numpy(dtype=float)
-    volume = vol_s.to_numpy(dtype=float)
-
-    current_close = float(close[-1])
-    if not np.isfinite(current_close) or current_close < min_price:
-        return None
-
-    dvol_20 = float(np.nanmean(close[-20:] * volume[-20:]))
-    if not np.isfinite(dvol_20) or dvol_20 < min_dollar_vol_20d:
-        return None
-
-    close_22 = float(close[-22])
-    close_126 = float(close[-126])
-    close_252 = float(close[-252])
-    if not (np.isfinite(close_22) and np.isfinite(close_126) and np.isfinite(close_252)):
-        return None
-
-    ret_12_1 = (close_22 / close_252 - 1.0) if close_252 > 0.0 else 0.0
-    ret_6_1 = (close_22 / close_126 - 1.0) if close_126 > 0.0 else 0.0
-
-    daily_rets_s = close_s.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
-    if len(daily_rets_s) < 126:
-        return None
-    daily_rets = daily_rets_s.to_numpy(dtype=float)
-
-    std_126 = float(np.std(daily_rets[-126:], ddof=1))
-    std_63 = float(np.std(daily_rets[-63:], ddof=1))
-    vol_126 = max(1e-4, std_126 * math.sqrt(252.0)) if np.isfinite(std_126) else 1e-4
-
-    rets_126 = daily_rets[-126:]
-    ret_126 = (current_close / close_126 - 1.0) if close_126 > 0.0 else 0.0
-    sign_126 = 1.0 if ret_126 > 0.0 else (-1.0 if ret_126 < 0.0 else 0.0)
-    pct_pos = float(np.mean(rets_126 > 0.0))
-    pct_neg = float(np.mean(rets_126 < 0.0))
-    fip_126 = sign_126 * (pct_pos - pct_neg)
-
-    mom_raw = 0.55 * ret_12_1 + 0.45 * ret_6_1
-    trend_raw = 0.6 * (ret_12_1 / max(0.12, vol_126)) + 0.4 * fip_126
-
-    neg_rets = np.minimum(0.0, rets_126)
-    downside_vol = float(np.sqrt(np.mean(neg_rets * neg_rets) * 252.0))
-    c_126 = close[-126:]
-    running_max = np.maximum.accumulate(c_126)
-    max_dd_126 = abs(float(np.min(c_126 / np.maximum(running_max, 1e-9) - 1.0)))
-    stability_raw = -(0.6 * downside_vol + 0.4 * max_dd_126)
-
-    sma_100 = float(np.mean(close[-100:]))
-    close_11 = float(close[-11])
-    ret_10d = (current_close / close_11 - 1.0) if close_11 > 0.0 else 0.0
-    vol_10d = max(1e-4, std_63 * math.sqrt(10.0)) if np.isfinite(std_63) else 1e-4
-    z_10d = float(np.clip(ret_10d / vol_10d, -2.5, 2.5))
-    timing_raw = -z_10d if current_close > sma_100 else -3.0
-
-    return (float(mom_raw), float(trend_raw), float(stability_raw), float(timing_raw), current_close)
+    return (
+        float(factors["mom_raw"]),
+        float(factors["trend_raw"]),
+        float(factors["stability_raw"]),
+        float(factors["timing_raw"]),
+        float(factors["close"]),
+    )
 
 
 class AdaptiveQuantLearner:
@@ -302,7 +244,8 @@ class AdaptiveQuantLearner:
         exit_dt_str = exit_date[:10]
         reason_upper = exit_reason.upper()
 
-        if pnl < 0.0 and reason_upper in ("STOP_LOSS", "REBALANCE_EXIT"):
+        is_stop_exit = reason_upper in STOP_EXIT_REASONS
+        if pnl < 0.0 and (is_stop_exit or reason_upper == "REBALANCE_EXIT"):
             prev = self.state.symbol_loss_streaks.get(symbol)
             new_streak = 1
             if prev is not None:
@@ -319,7 +262,7 @@ class AdaptiveQuantLearner:
 
         self.state.total_postmortems += 1
 
-        if reason_upper == "STOP_LOSS":
+        if is_stop_exit:
             category = "PENDING_STOP_EVAL"
             lesson = "Stop ejecutado; pendiente evaluación causal tras 21 días bursátiles."
         elif pnl >= 0.0:

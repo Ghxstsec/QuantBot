@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 try:
     import resource
 except ImportError:  # Windows compatibility
@@ -16,7 +17,7 @@ from typing import Any, Iterable
 
 import requests
 
-from quantbot.config import SECTOR_MAP, StrategyConfig, assert_tradable_equity
+from quantbot.config import SECTOR_MAP, StrategyConfig, assert_tradable_equity, compute_sell_reg_fee
 from quantbot.models import (
     AccountSnapshot,
     Fill,
@@ -176,6 +177,33 @@ class LocalPaperBroker(BrokerAdapter):
         event_type TEXT NOT NULL,
         summary TEXT NOT NULL,
         details_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_audit_snapshots (
+        run_id TEXT NOT NULL,
+        run_mode TEXT NOT NULL,
+        strategy_id TEXT NOT NULL,
+        session_date TEXT NOT NULL,
+        valuation_timestamp TEXT NOT NULL,
+        snapshot_kind TEXT NOT NULL,
+        cutoff_policy TEXT NOT NULL,
+        git_commit TEXT NOT NULL,
+        config_hash TEXT NOT NULL,
+        nav REAL NOT NULL,
+        cash REAL NOT NULL,
+        positions_value REAL NOT NULL,
+        target_gross_exposure REAL,
+        realized_gross_exposure REAL,
+        macro_budget_target REAL,
+        macro_regime TEXT,
+        simulated_slippage_usd REAL,
+        simulated_fees_usd REAL,
+        simulated_total_cost_usd REAL,
+        data_status_json TEXT NOT NULL,
+        null_reasons_json TEXT NOT NULL,
+        order_ids_json TEXT NOT NULL,
+        fill_order_ids_json TEXT NOT NULL,
+        PRIMARY KEY (run_id, strategy_id, session_date)
     );
     """
 
@@ -384,7 +412,7 @@ class LocalPaperBroker(BrokerAdapter):
                 if exec_qty <= 1e-8:
                     conn.rollback()
                     raise ValueError(f"SELL quantity for {symbol} is <= 0.")
-                fee = exec_qty * 0.000166 + exec_qty * fill_price * 0.0000278
+                fee = compute_sell_reg_fee(exec_qty, fill_price)
                 new_cash = cash + (exec_qty * fill_price) - fee
                 rem_qty = held_qty - exec_qty
                 if rem_qty <= 1e-8:
@@ -870,6 +898,322 @@ class LocalPaperBroker(BrokerAdapter):
             }
             for r in rows
         ]
+
+    @staticmethod
+    def _matches_session_date(client_order_id: str, ts: str, session_date: str) -> bool:
+        """Match order/fill rows to session_date via embedded CID date tag, else UTC timestamp prefix."""
+        if re.search(r"-\d{4}-\d{2}-\d{2}-", client_order_id):
+            return f"-{session_date}-" in client_order_id
+        return str(ts)[:10] == session_date
+
+    def get_session_order_and_fill_refs(self, session_date: str) -> dict[str, Any]:
+        """Reference broker orders/fills for session_date and sum realized simulated costs (no second ledger)."""
+        like_pat = f"%-{session_date}-%"
+        with self._connect() as conn:
+            order_rows = conn.execute(
+                """
+                SELECT client_order_id, side, ref_price, created_at
+                FROM orders
+                WHERE client_order_id LIKE ? OR substr(created_at, 1, 10) = ?
+                ORDER BY client_order_id ASC
+                """,
+                (like_pat, session_date),
+            ).fetchall()
+            fill_rows = conn.execute(
+                """
+                SELECT f.client_order_id, f.side, f.quantity, f.fill_price, f.fee, f.filled_at,
+                       o.ref_price AS order_ref_price
+                FROM fills f
+                LEFT JOIN orders o ON o.client_order_id = f.client_order_id
+                WHERE f.client_order_id LIKE ? OR substr(f.filled_at, 1, 10) = ?
+                ORDER BY f.client_order_id ASC
+                """,
+                (like_pat, session_date),
+            ).fetchall()
+
+        order_ids = sorted(
+            str(r["client_order_id"])
+            for r in order_rows
+            if self._matches_session_date(str(r["client_order_id"]), str(r["created_at"]), session_date)
+        )
+        matched_fills = [
+            r
+            for r in fill_rows
+            if self._matches_session_date(str(r["client_order_id"]), str(r["filled_at"]), session_date)
+        ]
+        fill_order_ids = sorted(str(r["client_order_id"]) for r in matched_fills)
+
+        slippage_usd: float | None = 0.0
+        fees_usd = 0.0
+        missing_ref_price = False
+        for r in matched_fills:
+            fees_usd += float(r["fee"])
+            ref_raw = r["order_ref_price"]
+            if ref_raw is None:
+                missing_ref_price = True
+                continue
+            ref_px = float(ref_raw)
+            fill_px = float(r["fill_price"])
+            qty = float(r["quantity"])
+            side = str(r["side"]).upper()
+            if side == "BUY":
+                assert slippage_usd is not None
+                slippage_usd += (fill_px - ref_px) * qty
+            else:
+                assert slippage_usd is not None
+                slippage_usd += (ref_px - fill_px) * qty
+
+        if missing_ref_price:
+            slippage_usd = None
+            total_cost_usd: float | None = None
+        else:
+            total_cost_usd = float(slippage_usd + fees_usd)
+
+        return {
+            "order_ids": order_ids,
+            "fill_order_ids": fill_order_ids,
+            "simulated_slippage_usd": float(slippage_usd) if slippage_usd is not None else None,
+            "simulated_fees_usd": float(fees_usd),
+            "simulated_total_cost_usd": total_cost_usd,
+            "missing_ref_price": missing_ref_price,
+        }
+
+    def upsert_daily_audit_snapshot(self, record: dict[str, Any]) -> str:
+        """Persist an idempotent daily audit snapshot keyed by (run_id, strategy_id, session_date)."""
+        run_mode = str(record["run_mode"])
+        if run_mode not in ("pilot", "formal"):
+            raise ValueError(f"Invalid run_mode {run_mode!r}; expected 'pilot' or 'formal'.")
+        snapshot_kind = str(record["snapshot_kind"])
+        if snapshot_kind not in ("INTRADAY", "EOD_FINAL"):
+            raise ValueError(
+                f"Invalid snapshot_kind {snapshot_kind!r}; expected 'INTRADAY' or 'EOD_FINAL'."
+            )
+
+        run_id = str(record["run_id"])
+        strategy_id = str(record["strategy_id"])
+        session_date = str(record["session_date"])
+
+        data_status_json = json.dumps(record.get("data_status") or {}, sort_keys=True, ensure_ascii=False)
+        null_reasons_json = json.dumps(record.get("null_reasons") or {}, sort_keys=True, ensure_ascii=False)
+        order_ids_json = json.dumps(sorted(str(x) for x in (record.get("order_ids") or [])), ensure_ascii=False)
+        fill_order_ids_json = json.dumps(
+            sorted(str(x) for x in (record.get("fill_order_ids") or [])), ensure_ascii=False
+        )
+
+        def _opt_float(val: Any) -> float | None:
+            return None if val is None else float(val)
+
+        params = (
+            run_id,
+            run_mode,
+            strategy_id,
+            session_date,
+            str(record["valuation_timestamp"]),
+            snapshot_kind,
+            str(record["cutoff_policy"]),
+            str(record["git_commit"]),
+            str(record["config_hash"]),
+            float(record["nav"]),
+            float(record["cash"]),
+            float(record["positions_value"]),
+            _opt_float(record.get("target_gross_exposure")),
+            _opt_float(record.get("realized_gross_exposure")),
+            _opt_float(record.get("macro_budget_target")),
+            None if record.get("macro_regime") is None else str(record.get("macro_regime")),
+            _opt_float(record.get("simulated_slippage_usd")),
+            _opt_float(record.get("simulated_fees_usd")),
+            _opt_float(record.get("simulated_total_cost_usd")),
+            data_status_json,
+            null_reasons_json,
+            order_ids_json,
+            fill_order_ids_json,
+        )
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                """
+                SELECT snapshot_kind, order_ids_json, fill_order_ids_json
+                FROM daily_audit_snapshots
+                WHERE run_id = ? AND strategy_id = ? AND session_date = ?
+                """,
+                (run_id, strategy_id, session_date),
+            ).fetchone()
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO daily_audit_snapshots (
+                        run_id, run_mode, strategy_id, session_date, valuation_timestamp,
+                        snapshot_kind, cutoff_policy, git_commit, config_hash,
+                        nav, cash, positions_value, target_gross_exposure, realized_gross_exposure,
+                        macro_budget_target, macro_regime,
+                        simulated_slippage_usd, simulated_fees_usd, simulated_total_cost_usd,
+                        data_status_json, null_reasons_json, order_ids_json, fill_order_ids_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+                conn.commit()
+                return "inserted"
+
+            existing_kind = str(existing["snapshot_kind"])
+            if existing_kind == "EOD_FINAL":
+                if snapshot_kind == "INTRADAY":
+                    conn.rollback()
+                    return "kept_eod_final"
+                if (
+                    str(existing["order_ids_json"]) == order_ids_json
+                    and str(existing["fill_order_ids_json"]) == fill_order_ids_json
+                ):
+                    conn.rollback()
+                    return "unchanged_eod_final"
+
+            conn.execute(
+                """
+                UPDATE daily_audit_snapshots
+                SET run_mode = ?,
+                    valuation_timestamp = ?,
+                    snapshot_kind = ?,
+                    cutoff_policy = ?,
+                    git_commit = ?,
+                    config_hash = ?,
+                    nav = ?,
+                    cash = ?,
+                    positions_value = ?,
+                    target_gross_exposure = ?,
+                    realized_gross_exposure = ?,
+                    macro_budget_target = ?,
+                    macro_regime = ?,
+                    simulated_slippage_usd = ?,
+                    simulated_fees_usd = ?,
+                    simulated_total_cost_usd = ?,
+                    data_status_json = ?,
+                    null_reasons_json = ?,
+                    order_ids_json = ?,
+                    fill_order_ids_json = ?
+                WHERE run_id = ? AND strategy_id = ? AND session_date = ?
+                """,
+                (
+                    run_mode,
+                    str(record["valuation_timestamp"]),
+                    snapshot_kind,
+                    str(record["cutoff_policy"]),
+                    str(record["git_commit"]),
+                    str(record["config_hash"]),
+                    float(record["nav"]),
+                    float(record["cash"]),
+                    float(record["positions_value"]),
+                    _opt_float(record.get("target_gross_exposure")),
+                    _opt_float(record.get("realized_gross_exposure")),
+                    _opt_float(record.get("macro_budget_target")),
+                    None if record.get("macro_regime") is None else str(record.get("macro_regime")),
+                    _opt_float(record.get("simulated_slippage_usd")),
+                    _opt_float(record.get("simulated_fees_usd")),
+                    _opt_float(record.get("simulated_total_cost_usd")),
+                    data_status_json,
+                    null_reasons_json,
+                    order_ids_json,
+                    fill_order_ids_json,
+                    run_id,
+                    strategy_id,
+                    session_date,
+                ),
+            )
+            conn.commit()
+            if existing_kind == "INTRADAY" and snapshot_kind == "EOD_FINAL":
+                return "upgraded_eod_final"
+            return "updated"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def get_daily_audit_snapshots(
+        self,
+        run_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Read daily audit snapshots ordered newest session first."""
+        with self._connect() as conn:
+            if run_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM daily_audit_snapshots
+                    WHERE run_id = ?
+                    ORDER BY session_date DESC, run_id DESC, strategy_id ASC
+                    LIMIT ?
+                    """,
+                    (str(run_id), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM daily_audit_snapshots
+                    ORDER BY session_date DESC, run_id DESC, strategy_id ASC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            results.append(
+                {
+                    "run_id": str(r["run_id"]),
+                    "run_mode": str(r["run_mode"]),
+                    "strategy_id": str(r["strategy_id"]),
+                    "session_date": str(r["session_date"]),
+                    "valuation_timestamp": str(r["valuation_timestamp"]),
+                    "snapshot_kind": str(r["snapshot_kind"]),
+                    "cutoff_policy": str(r["cutoff_policy"]),
+                    "git_commit": str(r["git_commit"]),
+                    "config_hash": str(r["config_hash"]),
+                    "nav": float(r["nav"]),
+                    "cash": float(r["cash"]),
+                    "positions_value": float(r["positions_value"]),
+                    "target_gross_exposure": (
+                        float(r["target_gross_exposure"])
+                        if r["target_gross_exposure"] is not None
+                        else None
+                    ),
+                    "realized_gross_exposure": (
+                        float(r["realized_gross_exposure"])
+                        if r["realized_gross_exposure"] is not None
+                        else None
+                    ),
+                    "macro_budget_target": (
+                        float(r["macro_budget_target"])
+                        if r["macro_budget_target"] is not None
+                        else None
+                    ),
+                    "macro_regime": str(r["macro_regime"]) if r["macro_regime"] is not None else None,
+                    "simulated_slippage_usd": (
+                        float(r["simulated_slippage_usd"])
+                        if r["simulated_slippage_usd"] is not None
+                        else None
+                    ),
+                    "simulated_fees_usd": (
+                        float(r["simulated_fees_usd"])
+                        if r["simulated_fees_usd"] is not None
+                        else None
+                    ),
+                    "simulated_total_cost_usd": (
+                        float(r["simulated_total_cost_usd"])
+                        if r["simulated_total_cost_usd"] is not None
+                        else None
+                    ),
+                    "data_status": json.loads(str(r["data_status_json"])),
+                    "null_reasons": json.loads(str(r["null_reasons_json"])),
+                    "order_ids": json.loads(str(r["order_ids_json"])),
+                    "fill_order_ids": json.loads(str(r["fill_order_ids_json"])),
+                }
+            )
+        return results
 
 
 class AlpacaPaperBroker(BrokerAdapter):

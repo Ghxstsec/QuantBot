@@ -56,6 +56,19 @@ class MacroSnapshot:
     summary_es: str
 
 
+@dataclass(frozen=True)
+class MacroEvaluationResult:
+    """Causal macro evaluation paired with explicit symbol-coverage and fallback status."""
+
+    snapshot: MacroSnapshot
+    available_symbols: tuple[str, ...]
+    missing_symbols: tuple[str, ...]
+    status: str  # "OK" | "PARTIAL_FALLBACK" | "MISSING_ALL"
+    fallback_used: bool
+    observed_budget_mult: float | None
+    note: str
+
+
 class MacroDataProvider:
     """Thread-safe read-only Yahoo Finance macro series client backed by SQLite WAL."""
 
@@ -513,4 +526,49 @@ def evaluate_macro_regime(
         risk_budget_mult=risk_budget_mult,
         sector_tilts=sector_tilts,
         summary_es=summary_es,
+    )
+
+
+def evaluate_macro_regime_with_status(
+    macro_panel: dict[str, pd.Series] | None,
+    as_of_date: pd.Timestamp | str,
+) -> MacroEvaluationResult:
+    """Evaluate macro regime causally and report missing symbols / synthetic fallback usage."""
+    panel = macro_panel if macro_panel is not None else {}
+    cutoff = _to_naive_ny_ts(as_of_date)
+
+    available: list[str] = []
+    missing: list[str] = []
+    for sym in MACRO_SYMBOLS:
+        sliced = _causal_slice(panel.get(sym), cutoff)
+        if not sliced.empty:
+            available.append(sym)
+        else:
+            missing.append(sym)
+
+    snapshot = evaluate_macro_regime(panel, as_of_date)
+    if not available:
+        status = "MISSING_ALL"
+        fallback_used = True
+        observed_budget_mult: float | None = None
+        note = "All MACRO_SYMBOLS missing <= cutoff; evaluate_macro_regime used static defaults."
+    elif missing:
+        status = "PARTIAL_FALLBACK"
+        fallback_used = True
+        observed_budget_mult = float(snapshot.risk_budget_mult)
+        note = f"Missing macro symbols defaulted in evaluate_macro_regime: {', '.join(missing)}"
+    else:
+        status = "OK"
+        fallback_used = False
+        observed_budget_mult = float(snapshot.risk_budget_mult)
+        note = "All MACRO_SYMBOLS available <= cutoff."
+
+    return MacroEvaluationResult(
+        snapshot=snapshot,
+        available_symbols=tuple(available),
+        missing_symbols=tuple(missing),
+        status=status,
+        fallback_used=fallback_used,
+        observed_budget_mult=observed_budget_mult,
+        note=note,
     )

@@ -23,6 +23,15 @@ def _get_column(df: pd.DataFrame, name: str) -> pd.Series:
     raise KeyError(f"Missing required column '{name}' in DataFrame columns {list(df.columns)}")
 
 
+def _align_ts(idx: pd.DatetimeIndex, ts: pd.Timestamp) -> pd.Timestamp:
+    """Align timestamp tz-awareness to match a DatetimeIndex."""
+    if idx.tz is not None and ts.tzinfo is None:
+        return ts.tz_localize(idx.tz)
+    if idx.tz is None and ts.tzinfo is not None:
+        return ts.tz_localize(None)
+    return ts
+
+
 def _slice_as_of(df: pd.DataFrame, as_of_ts: pd.Timestamp) -> pd.DataFrame:
     """Strictly truncate DataFrame to rows with index <= as_of_ts (zero look-ahead)."""
     if df.empty:
@@ -32,12 +41,7 @@ def _slice_as_of(df: pd.DataFrame, as_of_ts: pd.Timestamp) -> pd.DataFrame:
         idx = pd.DatetimeIndex(idx)
         df = df.copy()
         df.index = idx
-    if idx.tz is not None and as_of_ts.tzinfo is None:
-        as_of_cmp = as_of_ts.tz_localize(idx.tz)
-    elif idx.tz is None and as_of_ts.tzinfo is not None:
-        as_of_cmp = as_of_ts.tz_localize(None)
-    else:
-        as_of_cmp = as_of_ts
+    as_of_cmp = _align_ts(idx, as_of_ts)
 
     if idx.is_monotonic_increasing:
         pos = int(idx.searchsorted(as_of_cmp, side="right"))
@@ -56,6 +60,169 @@ def _centered_percentile_rank(values: list[float]) -> list[float]:
     return (2.0 * pct - 1.0).tolist()
 
 
+def project_constrained_weights(
+    raw_weights: dict[str, float],
+    sector_map: dict[str, str],
+    max_single: float,
+    max_sector: float,
+) -> dict[str, float]:
+    """Project positive weights onto single-stock (<=max_single), sector (<=max_sector), and gross (<=1.0) simplex."""
+    if not raw_weights:
+        return {}
+
+    syms = list(raw_weights.keys())
+    w = np.array([max(0.0, float(raw_weights[s])) for s in syms], dtype=float)
+    total = float(w.sum())
+    if total <= 0.0:
+        return {}
+    w /= total
+
+    sectors = [sector_map.get(s, "Unknown") for s in syms]
+    unique_sectors = set(sectors)
+
+    for _ in range(30):
+        # 1. Single-name cap
+        w = np.minimum(w, max_single)
+
+        # 2. Sector cap
+        for sec in unique_sectors:
+            mask = np.array([s == sec for s in sectors], dtype=bool)
+            sec_sum = float(w[mask].sum())
+            if sec_sum > max_sector and sec_sum > 0.0:
+                w[mask] *= max_sector / sec_sum
+
+        # 3. Total weight normalization / slack redistribution
+        total = float(w.sum())
+        if total > 1.0:
+            w /= total
+        elif total < 1.0 - 1e-9:
+            slack = 1.0 - total
+            sec_sums = {
+                sec: float(sum(w[i] for i, s in enumerate(sectors) if s == sec))
+                for sec in unique_sectors
+            }
+            headroom = np.array(
+                [
+                    max(
+                        0.0,
+                        min(
+                            max_single - w[i],
+                            max_sector - sec_sums[sectors[i]],
+                        ),
+                    )
+                    for i in range(len(syms))
+                ],
+                dtype=float,
+            )
+            hr_sum = float(headroom.sum())
+            if hr_sum <= 1e-12:
+                break
+            w += headroom * min(1.0, slack / hr_sum)
+
+    # Final strict constraint enforcement pass
+    w = np.minimum(w, max_single)
+    for sec in unique_sectors:
+        mask = np.array([s == sec for s in sectors], dtype=bool)
+        sec_sum = float(w[mask].sum())
+        if sec_sum > max_sector and sec_sum > 0.0:
+            w[mask] *= max_sector / sec_sum
+    total = float(w.sum())
+    if total > 1.0:
+        w /= total
+
+    return {syms[i]: float(w[i]) for i in range(len(syms)) if w[i] > 1e-9}
+
+
+def compute_hybrid_raw_factors(
+    df_slice: pd.DataFrame,
+    min_price: float,
+    min_dollar_vol_20d: float,
+    min_history_days: int,
+) -> dict[str, Any] | None:
+    """Compute canonical Hybrid raw factor values strictly from df_slice <= as_of_date."""
+    min_bars = max(252, int(min_history_days))
+    if df_slice.empty or len(df_slice) < min_bars:
+        return None
+
+    close_s = _get_column(df_slice, "close").astype(float)
+    vol_s = _get_column(df_slice, "volume").astype(float)
+
+    close = close_s.to_numpy(dtype=float)
+    volume = vol_s.to_numpy(dtype=float)
+
+    current_close = float(close[-1])
+    if not np.isfinite(current_close) or current_close < min_price:
+        return None
+
+    dollar_vol_20d = float(np.nanmean(close[-20:] * volume[-20:]))
+    if not np.isfinite(dollar_vol_20d) or dollar_vol_20d < min_dollar_vol_20d:
+        return None
+
+    close_22 = float(close[-22])
+    close_126 = float(close[-126])
+    close_252 = float(close[-252])
+    if not (np.isfinite(close_22) and np.isfinite(close_126) and np.isfinite(close_252)):
+        return None
+
+    ret_12_1 = (close_22 / close_252 - 1.0) if close_252 > 0.0 else 0.0
+    ret_6_1 = (close_22 / close_126 - 1.0) if close_126 > 0.0 else 0.0
+
+    daily_rets_s = close_s.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    if len(daily_rets_s) < 126:
+        return None
+    daily_rets = daily_rets_s.to_numpy(dtype=float)
+
+    std_126 = float(np.std(daily_rets[-126:], ddof=1))
+    std_63 = float(np.std(daily_rets[-63:], ddof=1))
+    vol_126 = max(1e-4, std_126 * math.sqrt(252.0)) if np.isfinite(std_126) else 1e-4
+    vol_63 = max(1e-4, std_63 * math.sqrt(252.0)) if np.isfinite(std_63) else 1e-4
+
+    mom_raw = 0.55 * ret_12_1 + 0.45 * ret_6_1
+
+    # Frog-in-the-pan continuity & Sharpe-adjusted trend over 126 trading days
+    rets_126 = daily_rets[-126:]
+    ret_126 = (current_close / close_126 - 1.0) if close_126 > 0.0 else 0.0
+    sign_126 = 1.0 if ret_126 > 0.0 else (-1.0 if ret_126 < 0.0 else 0.0)
+    pct_pos = float(np.mean(rets_126 > 0.0))
+    pct_neg = float(np.mean(rets_126 < 0.0))
+    fip_126 = sign_126 * (pct_pos - pct_neg)
+    trend_raw = 0.6 * (ret_12_1 / max(0.12, vol_126)) + 0.4 * fip_126
+
+    # Downside stability over 126 trading days
+    neg_rets = np.minimum(0.0, rets_126)
+    downside_vol = float(np.sqrt(np.mean(neg_rets * neg_rets) * 252.0))
+    c_126 = close[-126:]
+    running_max = np.maximum.accumulate(c_126)
+    max_dd_126 = abs(float(np.min(c_126 / np.maximum(running_max, 1e-9) - 1.0)))
+    stability_raw = -(0.6 * downside_vol + 0.4 * max_dd_126)
+
+    # Pullback timing relative to 100/150/200 SMAs
+    sma_100 = float(np.mean(close[-100:]))
+    sma_150 = float(np.mean(close[-150:]))
+    sma_200 = float(np.mean(close[-200:]))
+    close_11 = float(close[-11])
+    ret_10d = (current_close / close_11 - 1.0) if close_11 > 0.0 else 0.0
+    vol_10d = max(1e-4, std_63 * math.sqrt(10.0)) if np.isfinite(std_63) else 1e-4
+    z_10d = float(np.clip(ret_10d / vol_10d, -2.5, 2.5))
+    timing_raw = -z_10d if current_close > sma_100 else -3.0
+
+    return {
+        "close": current_close,
+        "ret_12_1": ret_12_1,
+        "ret_6_1": ret_6_1,
+        "vol_63": vol_63,
+        "vol_126": vol_126,
+        "sma_100": sma_100,
+        "sma_150": sma_150,
+        "sma_200": sma_200,
+        "mom_raw": mom_raw,
+        "trend_raw": trend_raw,
+        "stability_raw": stability_raw,
+        "timing_raw": timing_raw,
+        "daily_rets": daily_rets_s.iloc[-60:],
+    }
+
+
 class HybridEquityAlphaStrategy:
     """Multi-factor individual-equity strategy with regime breadth and vol targeting."""
 
@@ -70,74 +237,19 @@ class HybridEquityAlphaStrategy:
         as_of_str: str,
     ) -> dict[str, Any] | None:
         """Compute causal factor metrics for a single stock using data <= as_of_date."""
-        if df_slice.empty or len(df_slice) < self.config.min_history_days:
+        factors = compute_hybrid_raw_factors(
+            df_slice=df_slice,
+            min_price=self.config.min_price,
+            min_dollar_vol_20d=self.config.min_dollar_vol_20d,
+            min_history_days=self.config.min_history_days,
+        )
+        if factors is None:
             return None
 
-        close_s = _get_column(df_slice, "close").astype(float)
-        high_s = _get_column(df_slice, "high").astype(float)
-        low_s = _get_column(df_slice, "low").astype(float)
-        vol_s = _get_column(df_slice, "volume").astype(float)
-
-        close = close_s.to_numpy(dtype=float)
-        high = high_s.to_numpy(dtype=float)
-        low = low_s.to_numpy(dtype=float)
-        volume = vol_s.to_numpy(dtype=float)
-
-        current_close = float(close[-1])
-        if not np.isfinite(current_close) or current_close < self.config.min_price:
-            return None
-
-        dollar_vol_20d = float(np.nanmean(close[-20:] * volume[-20:]))
-        if not np.isfinite(dollar_vol_20d) or dollar_vol_20d < self.config.min_dollar_vol_20d:
-            return None
-
-        close_22 = float(close[-22])
-        close_126 = float(close[-126])
-        close_252 = float(close[-252])
-        if not (np.isfinite(close_22) and np.isfinite(close_126) and np.isfinite(close_252)):
-            return None
-
-        ret_12_1 = (close_22 / close_252 - 1.0) if close_252 > 0.0 else 0.0
-        ret_6_1 = (close_22 / close_126 - 1.0) if close_126 > 0.0 else 0.0
-
-        daily_rets_s = close_s.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
-        if len(daily_rets_s) < 126:
-            return None
-        daily_rets = daily_rets_s.to_numpy(dtype=float)
-
-        std_126 = float(np.std(daily_rets[-126:], ddof=1))
-        std_63 = float(np.std(daily_rets[-63:], ddof=1))
-        vol_126 = max(1e-4, std_126 * math.sqrt(252.0)) if np.isfinite(std_126) else 1e-4
-        vol_63 = max(1e-4, std_63 * math.sqrt(252.0)) if np.isfinite(std_63) else 1e-4
-
-        mom_raw = 0.55 * ret_12_1 + 0.45 * ret_6_1
-
-        # Frog-in-the-pan continuity & Sharpe-adjusted trend over 126 trading days
-        rets_126 = daily_rets[-126:]
-        ret_126 = (current_close / close_126 - 1.0) if close_126 > 0.0 else 0.0
-        sign_126 = 1.0 if ret_126 > 0.0 else (-1.0 if ret_126 < 0.0 else 0.0)
-        pct_pos = float(np.mean(rets_126 > 0.0))
-        pct_neg = float(np.mean(rets_126 < 0.0))
-        fip_126 = sign_126 * (pct_pos - pct_neg)
-        trend_raw = 0.6 * (ret_12_1 / max(0.12, vol_126)) + 0.4 * fip_126
-
-        # Downside stability over 126 trading days
-        neg_rets = np.minimum(0.0, rets_126)
-        downside_vol = float(np.sqrt(np.mean(neg_rets * neg_rets) * 252.0))
-        c_126 = close[-126:]
-        running_max = np.maximum.accumulate(c_126)
-        max_dd_126 = abs(float(np.min(c_126 / np.maximum(running_max, 1e-9) - 1.0)))
-        stability_raw = -(0.6 * downside_vol + 0.4 * max_dd_126)
-
-        # Pullback timing relative to 100/150/200 SMAs
-        sma_100 = float(np.mean(close[-100:]))
-        sma_150 = float(np.mean(close[-150:]))
-        sma_200 = float(np.mean(close[-200:]))
-        close_11 = float(close[-11])
-        ret_10d = (current_close / close_11 - 1.0) if close_11 > 0.0 else 0.0
-        vol_10d = max(1e-4, std_63 * math.sqrt(10.0)) if np.isfinite(std_63) else 1e-4
-        z_10d = float(np.clip(ret_10d / vol_10d, -2.5, 2.5))
-        timing_raw = -z_10d if current_close > sma_100 else -3.0
+        close = _get_column(df_slice, "close").astype(float).to_numpy(dtype=float)
+        high = _get_column(df_slice, "high").astype(float).to_numpy(dtype=float)
+        low = _get_column(df_slice, "low").astype(float).to_numpy(dtype=float)
+        current_close = float(factors["close"])
 
         # 20-day Average True Range
         prev_close = close[-21:-1]
@@ -156,21 +268,21 @@ class HybridEquityAlphaStrategy:
             "sector": sector,
             "date": as_of_str,
             "close": current_close,
-            "ret_12_1": ret_12_1,
-            "vol_63": vol_63,
-            "vol_126": vol_126,
+            "ret_12_1": factors["ret_12_1"],
+            "vol_63": factors["vol_63"],
+            "vol_126": factors["vol_126"],
             "atr_20": atr_20,
-            "sma_100": sma_100,
-            "sma_150": sma_150,
-            "sma_200": sma_200,
-            "above_sma100": current_close > sma_100,
-            "above_sma150": current_close > sma_150,
-            "above_sma200": current_close > sma_200,
-            "mom_raw": mom_raw,
-            "trend_raw": trend_raw,
-            "stability_raw": stability_raw,
-            "timing_raw": timing_raw,
-            "daily_rets": daily_rets_s.iloc[-60:],
+            "sma_100": factors["sma_100"],
+            "sma_150": factors["sma_150"],
+            "sma_200": factors["sma_200"],
+            "above_sma100": current_close > factors["sma_100"],
+            "above_sma150": current_close > factors["sma_150"],
+            "above_sma200": current_close > factors["sma_200"],
+            "mom_raw": factors["mom_raw"],
+            "trend_raw": factors["trend_raw"],
+            "stability_raw": factors["stability_raw"],
+            "timing_raw": factors["timing_raw"],
+            "daily_rets": factors["daily_rets"],
         }
 
     def _project_weights(
@@ -179,72 +291,12 @@ class HybridEquityAlphaStrategy:
         sector_map: dict[str, str],
     ) -> dict[str, float]:
         """Project weights onto single-stock (<=max_single), sector (<=max_sector), and gross (<=1.0) simplex."""
-        if not raw_weights:
-            return {}
-
-        syms = list(raw_weights.keys())
-        w = np.array([max(0.0, raw_weights[s]) for s in syms], dtype=float)
-        total = float(w.sum())
-        if total <= 0.0:
-            return {}
-        w /= total
-
-        max_single = self.config.max_single_weight
-        max_sector = self.config.max_sector_weight
-        sectors = [sector_map.get(s, "Unknown") for s in syms]
-        unique_sectors = set(sectors)
-
-        for _ in range(30):
-            # 1. Single-name cap
-            w = np.minimum(w, max_single)
-
-            # 2. Sector cap
-            for sec in unique_sectors:
-                mask = np.array([s == sec for s in sectors], dtype=bool)
-                sec_sum = float(w[mask].sum())
-                if sec_sum > max_sector and sec_sum > 0.0:
-                    w[mask] *= max_sector / sec_sum
-
-            # 3. Total weight normalization / slack redistribution
-            total = float(w.sum())
-            if total > 1.0:
-                w /= total
-            elif total < 1.0 - 1e-9:
-                slack = 1.0 - total
-                sec_sums = {
-                    sec: float(sum(w[i] for i, s in enumerate(sectors) if s == sec))
-                    for sec in unique_sectors
-                }
-                headroom = np.array(
-                    [
-                        max(
-                            0.0,
-                            min(
-                                max_single - w[i],
-                                max_sector - sec_sums[sectors[i]],
-                            ),
-                        )
-                        for i in range(len(syms))
-                    ],
-                    dtype=float,
-                )
-                hr_sum = float(headroom.sum())
-                if hr_sum <= 1e-12:
-                    break
-                w += headroom * min(1.0, slack / hr_sum)
-
-        # Final strict constraint enforcement pass
-        w = np.minimum(w, max_single)
-        for sec in unique_sectors:
-            mask = np.array([s == sec for s in sectors], dtype=bool)
-            sec_sum = float(w[mask].sum())
-            if sec_sum > max_sector and sec_sum > 0.0:
-                w[mask] *= max_sector / sec_sum
-        total = float(w.sum())
-        if total > 1.0:
-            w /= total
-
-        return {syms[i]: float(w[i]) for i in range(len(syms)) if w[i] > 1e-9}
+        return project_constrained_weights(
+            raw_weights=raw_weights,
+            sector_map=sector_map,
+            max_single=self.config.max_single_weight,
+            max_sector=self.config.max_sector_weight,
+        )
 
     def compute_signals(
         self,

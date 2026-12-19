@@ -123,22 +123,59 @@ class AccountSnapshot:
 
 
 @dataclass(frozen=True)
+class SimulationOrderRecord:
+    order_id: str
+    symbol: str
+    side: str
+    requested_qty: float
+    signal_date: str
+    target_execution_date: str
+    reason: str
+    status: str
+    status_reason: str
+    stop_trigger_price: float | None = None
+    stop_evaluation_timing: str | None = None
+
+
+@dataclass(frozen=True)
+class SimulationFillRecord:
+    fill_id: str
+    order_id: str
+    symbol: str
+    side: str
+    quantity: float
+    signal_date: str
+    execution_date: str
+    open_price: float
+    fill_price: float
+    slippage_bps: float
+    fee: float
+    notional: float
+    reason: str
+
+
+@dataclass(frozen=True)
 class BacktestMetrics:
     name: str
     start_date: str
     end_date: str
-    cagr: float
-    total_return: float
-    ann_vol: float
-    sharpe: float
-    sortino: float
-    max_drawdown: float
-    calmar: float
-    annual_turnover: float
+    cagr: float | None
+    total_return: float | None
+    ann_vol: float | None
+    sharpe: float | None
+    sortino: float | None
+    max_drawdown: float | None
+    calmar: float | None
+    annual_turnover: float | None
     total_trades: int
-    win_rate: float
-    profit_factor: float
+    win_rate: float | None
+    profit_factor: float | None
     annual_returns: dict[str, float] = field(default_factory=dict)
+    total_orders: int = 0
+    total_fills: int = 0
+    closed_trades: int = 0
+    metric_status: str = "OK"
+    null_reasons: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

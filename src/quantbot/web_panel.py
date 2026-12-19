@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from quantbot.broker import get_process_ram_mb
 from quantbot.calendar_us import is_market_open, ny_now
 from quantbot.config import TARGET_HURDLE_CAGR, UNIVERSE_STOCKS, StrategyConfig
+from quantbot.learn_catalog import build_learn_payload, render_learn_html
 
 logger = logging.getLogger("quantbot.web_panel")
 
@@ -219,36 +220,50 @@ def _downsample_curve(curve: dict[str, Any], max_points: int = MAX_CURVE_POINTS)
 
 def _read_backtest_metrics(reports_dir: Path) -> tuple[bool, dict[str, Any]]:
     metrics_path = reports_dir / "backtest_metrics.json"
+    empty_payload: dict[str, Any] = {
+        "exists": False,
+        "schema_version": None,
+        "run_id": None,
+        "generated_at": None,
+        "git_commit": None,
+        "date_range": {},
+        "effective_config": {},
+        "data_sources": {},
+        "coverage_status": {},
+        "formulas": {},
+        "metrics": {},
+        "curves": {},
+        "learning_summary": {},
+    }
     if not metrics_path.is_file():
-        return False, {
-            "exists": False,
-            "generated_at": None,
-            "metrics": {},
-            "curves": {},
-            "learning_summary": {},
-        }
+        return False, empty_payload
 
     try:
         raw = json.loads(metrics_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False, {
-            "exists": False,
-            "generated_at": None,
-            "metrics": {},
-            "curves": {},
-            "learning_summary": {},
-        }
+        return False, empty_payload
 
-    raw_curves = raw.get("curves", {}) if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return False, empty_payload
+
+    raw_curves = raw.get("curves", {}) if isinstance(raw.get("curves"), dict) else {}
     downsampled_curves = {
         str(k): _downsample_curve(v)
         for k, v in raw_curves.items()
         if isinstance(v, dict)
     }
-    raw_learning = raw.get("learning_summary", {}) if isinstance(raw, dict) else {}
+    raw_learning = raw.get("learning_summary", {})
     return True, {
         "exists": True,
+        "schema_version": raw.get("schema_version") or "1.0-legacy",
+        "run_id": raw.get("run_id"),
         "generated_at": raw.get("generated_at"),
+        "git_commit": raw.get("git_commit"),
+        "date_range": raw.get("date_range") if isinstance(raw.get("date_range"), dict) else {},
+        "effective_config": raw.get("effective_config") if isinstance(raw.get("effective_config"), dict) else {},
+        "data_sources": raw.get("data_sources") if isinstance(raw.get("data_sources"), dict) else {},
+        "coverage_status": raw.get("coverage_status") if isinstance(raw.get("coverage_status"), dict) else {},
+        "formulas": raw.get("formulas") if isinstance(raw.get("formulas"), dict) else {},
         "metrics": raw.get("metrics", {}),
         "curves": downsampled_curves,
         "learning_summary": raw_learning if isinstance(raw_learning, dict) else {},
@@ -625,12 +640,11 @@ def _read_arena_data(config: StrategyConfig) -> dict[str, Any]:
     any_db_exists = False
 
     for sid, prof_dict in serialized_profiles.items():
-        db_path = (
-            strategy_db_path(config, sid)
-            if strategy_db_path is not None
-            else (config.data_dir / f"paper_{sid}.db")
-        )
-        paper = _read_paper_db(db_path, config)
+        if strategy_db_path is not None and sid in STRATEGY_PROFILES:
+            db_path = strategy_db_path(config, sid)
+            paper = _read_paper_db(db_path, config)
+        else:
+            paper = _read_paper_db(config.data_dir / "__unregistered_strategy__.db", config)
         if paper["paper_db_exists"]:
             any_db_exists = True
         acct = paper["account"]
@@ -659,7 +673,13 @@ def _read_arena_data(config: StrategyConfig) -> dict[str, Any]:
                 "max_drawdown": bt.get("max_drawdown"),
                 "calmar": bt.get("calmar"),
                 "win_rate": bt.get("win_rate"),
+                "profit_factor": bt.get("profit_factor"),
                 "total_trades": bt.get("total_trades"),
+                "total_orders": bt.get("total_orders"),
+                "total_fills": bt.get("total_fills"),
+                "closed_trades": bt.get("closed_trades"),
+                "metric_status": bt.get("metric_status"),
+                "null_reasons": bt.get("null_reasons") if isinstance(bt.get("null_reasons"), dict) else {},
                 "ret_2022": ann.get("2022"),
                 "ret_2024": ann.get("2024"),
                 "annual_returns": ann,
@@ -670,7 +690,15 @@ def _read_arena_data(config: StrategyConfig) -> dict[str, Any]:
 
     return {
         "arena_exists": bool(metrics_loaded or any_db_exists),
+        "schema_version": (raw.get("schema_version") or "1.0-legacy") if metrics_loaded else None,
+        "run_id": raw.get("run_id"),
         "generated_at": raw.get("generated_at"),
+        "git_commit": raw.get("git_commit"),
+        "date_range": raw.get("date_range") if isinstance(raw.get("date_range"), dict) else {},
+        "effective_config": raw.get("effective_config") if isinstance(raw.get("effective_config"), dict) else {},
+        "data_sources": raw.get("data_sources") if isinstance(raw.get("data_sources"), dict) else {},
+        "coverage_status": raw.get("coverage_status") if isinstance(raw.get("coverage_status"), dict) else {},
+        "formulas": raw.get("formulas") if isinstance(raw.get("formulas"), dict) else {},
         "initial_capital": round(initial_capital, 2),
         "profiles": serialized_profiles,
         "leaderboard": leaderboard,
@@ -829,6 +857,19 @@ def build_health_payload(config: StrategyConfig, start_monotonic: float) -> dict
     }
 
 
+def _build_learn_response_payload(config: StrategyConfig) -> dict[str, Any]:
+    """Build read-only /api/learn payload reusing existing artifact loaders (no network or backtest)."""
+    _, backtest_data = _read_backtest_metrics(config.reports_dir)
+    arena_data = _read_arena_data(config)
+    intel_data = _read_quant_intel(config)
+    return build_learn_payload(
+        config,
+        backtest_data=backtest_data,
+        arena_data=arena_data,
+        intel_data=intel_data,
+    )
+
+
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -837,177 +878,497 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <title>QuantBot · Panel LAN en Vivo</title>
   <style>
     :root {
-      --bg: #0b101b;
-      --surface: #121a2b;
-      --surface-2: #182238;
-      --border: #25334f;
-      --text: #e6edf7;
-      --muted: #8fa3c4;
-      --accent: #38bdf8;
-      --accent-2: #818cf8;
-      --green: #22c55e;
-      --red: #ef4444;
-      --amber: #f59e0b;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg: #090a0c;
+      --surface: #111317;
+      --surface-2: #171a20;
+      --surface-3: #1e222a;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --text: #f3f4f6;
+      --text-2: #c5cbd6;
+      --muted: #7c8596;
+      --accent: #2dd4bf;
+      --accent-2: #60a5fa;
+      --green: #34d399;
+      --red: #f87171;
+      --amber: #fbbf24;
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 7px;
+      --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 28px rgba(0, 0, 0, 0.28);
+      --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; color-scheme: dark; }
     body {
       margin: 0;
-      padding: 18px;
-      background: radial-gradient(circle at top right, #142038 0%, var(--bg) 55%);
+      padding: 0 0 36px 0;
+      background:
+        radial-gradient(1200px 520px at 78% -8%, rgba(45, 212, 191, 0.055), transparent 62%),
+        radial-gradient(900px 420px at 14% 0%, rgba(96, 165, 250, 0.04), transparent 58%),
+        var(--bg);
       color: var(--text);
       font-family: var(--sans);
-      line-height: 1.45;
+      font-size: 14px;
+      line-height: 1.48;
+      -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 1440px; margin: 0 auto; }
-    header {
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(9, 10, 12, 0.84);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 10px 22px;
       display: flex;
       flex-wrap: wrap;
-      justify-content: space-between;
       align-items: center;
+      justify-content: space-between;
       gap: 12px;
-      padding: 16px 20px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      margin-bottom: 12px;
     }
-    .brand { display: flex; flex-direction: column; gap: 4px; }
-    .brand h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.01em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .subline { color: var(--muted); font-size: 0.85rem; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .brand-row { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, rgba(45, 212, 191, 0.18), rgba(96, 165, 250, 0.1));
+      border: 1px solid rgba(45, 212, 191, 0.35);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      margin: 0;
+      font-size: 1.08rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--text);
+    }
+    .jump-nav {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 9px;
+      background: rgba(23, 26, 32, 0.85);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .jump-nav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.76rem;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 6px;
+      white-space: nowrap;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+    .jump-nav a:hover { color: var(--text); background: var(--surface-3); }
+    .container { max-width: 1480px; margin: 0 auto; padding: 14px 22px 0 22px; }
+    section[id] { scroll-margin-top: 72px; }
+    .meta-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .subline {
+      color: var(--muted);
+      font-size: 0.79rem;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 4px 10px;
+      padding: 3px 9px;
       border-radius: 999px;
-      font-size: 0.78rem;
+      font-size: 0.72rem;
       font-weight: 600;
+      letter-spacing: 0.01em;
       border: 1px solid var(--border);
       background: var(--surface-2);
-      color: var(--text);
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums lining-nums;
     }
-    .pill.open { border-color: rgba(34,197,94,0.45); color: #86efac; background: rgba(34,197,94,0.12); }
-    .pill.closed { border-color: rgba(245,158,11,0.4); color: #fcd34d; background: rgba(245,158,11,0.1); }
-    .pill.policy { border-color: rgba(56,189,248,0.4); color: #7dd3fc; background: rgba(56,189,248,0.1); }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
-    .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .pill.open { border-color: rgba(52, 211, 153, 0.38); color: #6ee7b7; background: rgba(52, 211, 153, 0.1); }
+    .pill.closed { border-color: rgba(251, 191, 36, 0.34); color: #fcd34d; background: rgba(251, 191, 36, 0.09); }
+    .pill.policy { border-color: rgba(45, 212, 191, 0.32); color: #99f6e4; background: rgba(45, 212, 191, 0.09); }
+    .pill.danger { border-color: rgba(248, 113, 113, 0.42); color: #fca5a5; background: rgba(248, 113, 113, 0.12); }
+    .pill.ip { font-family: var(--mono); font-size: 0.70rem; color: var(--text-2); background: var(--surface); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex-shrink: 0; }
+    .pill.open .dot { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.65); animation: livePulse 2s infinite; }
+    @keyframes livePulse {
+      0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.6); }
+      70% { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    }
+    .controls { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
     button {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       background: var(--surface-2);
-      color: var(--text);
+      color: var(--text-2);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 7px 12px;
-      font-size: 0.82rem;
+      padding: 6px 11px;
+      font-size: 0.78rem;
       font-weight: 600;
+      font-family: var(--sans);
       cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
     }
-    button:hover { border-color: var(--accent); color: #fff; }
-    button.active { background: rgba(56,189,248,0.16); border-color: var(--accent); color: #bae6fd; }
+    button:hover { border-color: var(--border-strong); color: var(--text); background: var(--surface-3); }
+    button.active {
+      background: rgba(45, 212, 191, 0.13);
+      border-color: rgba(45, 212, 191, 0.45);
+      color: #99f6e4;
+    }
+    a.nav-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      background: rgba(45, 212, 191, 0.11);
+      color: #99f6e4;
+      border: 1px solid rgba(45, 212, 191, 0.38);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+    }
+    a.nav-link:hover { border-color: var(--accent); background: rgba(45, 212, 191, 0.18); color: #f0fdfa; }
     .hw-strip {
       display: flex;
       flex-wrap: wrap;
-      gap: 14px;
+      gap: 10px 14px;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 16px;
-      background: rgba(18, 26, 43, 0.85);
+      padding: 9px 14px;
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      font-size: 0.82rem;
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-card);
+      font-size: 0.76rem;
       color: var(--muted);
       margin-bottom: 14px;
     }
-    .hw-items { display: flex; flex-wrap: wrap; gap: 16px; }
-    .hw-item strong { color: var(--text); font-family: var(--mono); font-weight: 600; }
-    .kpi-grid {
+    .hw-items { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+    .hw-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .hw-item strong {
+      color: var(--text);
+      font-family: var(--mono);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .hw-ram-wrap { display: inline-flex; align-items: center; gap: 7px; }
+    .hw-ram-track {
+      width: 58px;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: inline-block;
+    }
+    .hw-ram-fill {
+      display: block;
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.35s ease;
+    }
+    .bento-hero {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      grid-template-columns: 1fr;
       gap: 12px;
       margin-bottom: 16px;
+    }
+    @media (min-width: 1080px) {
+      .bento-hero { grid-template-columns: 1.45fr 2fr; align-items: stretch; }
+    }
+    .hero-card {
+      background:
+        radial-gradient(420px 200px at 0% 0%, rgba(45, 212, 191, 0.085), transparent 68%),
+        var(--surface);
+      border: 1px solid var(--border);
+      border-left: 2px solid rgba(45, 212, 191, 0.72);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+    .eyebrow {
+      font-size: 0.67rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.085em;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 3px;
+    }
+    .eyebrow.accent { color: var(--accent); }
+    .hero-eq {
+      font-family: var(--mono);
+      font-size: 2.15rem;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.08;
+      color: var(--text);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .hero-ret-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.9rem;
+      font-weight: 700;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .hero-ret-pill.pos { background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.38); color: #6ee7b7; }
+    .hero-ret-pill.neg { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.4); color: #fca5a5; }
+    .hero-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .alloc-block { display: flex; flex-direction: column; gap: 6px; }
+    .alloc-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.75rem;
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .alloc-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+    }
+    .alloc-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.35s ease;
+    }
+    .kpi-bento-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+    }
+    @media (min-width: 1080px) {
+      .kpi-bento-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-card);
       padding: 13px 15px;
+      transition: border-color 0.15s ease;
     }
-    .kpi-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .kpi-val { font-size: 1.35rem; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
-    .kpi-sub { font-size: 0.78rem; color: var(--muted); margin-top: 3px; font-family: var(--mono); }
+    .kpi:hover { border-color: var(--border-strong); }
+    .kpi.bt-card { background: linear-gradient(180deg, rgba(96, 165, 250, 0.04) 0%, var(--surface) 60%); }
+    .kpi-label {
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-weight: 500;
+      margin-top: 2px;
+    }
+    .kpi-val {
+      font-size: 1.32rem;
+      font-weight: 700;
+      font-family: var(--mono);
+      letter-spacing: -0.02em;
+      margin-top: 4px;
+      color: var(--text);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    .kpi-sub {
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-top: 4px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
     .pos { color: var(--green); }
     .neg { color: var(--red); }
     .warn { color: var(--amber); }
-    .charts-grid {
-      display: grid;
-      grid-template-columns: 1fr;
-      gap: 14px;
-      margin-bottom: 16px;
-    }
+    .charts-grid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-bottom: 14px; }
     @media (min-width: 1080px) {
       .charts-two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 15px 17px;
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+      padding: 16px 19px;
       margin-bottom: 14px;
     }
     .card-head {
       display: flex;
       justify-content: space-between;
-      align-items: center;
+      align-items: flex-end;
       flex-wrap: wrap;
       gap: 10px;
-      margin-bottom: 10px;
+      margin-bottom: 12px;
     }
-    .card-title { margin: 0; font-size: 1rem; font-weight: 600; }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    .card-title-group { display: flex; flex-direction: column; gap: 1px; }
+    .card-title {
+      margin: 0;
+      font-size: 1.01rem;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+    .table-wrap { overflow-x: auto; border-radius: 9px; border: 1px solid var(--border); background: rgba(9, 10, 12, 0.35); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; font-variant-numeric: tabular-nums lining-nums; }
     th, td {
-      padding: 8px 10px;
+      padding: 8px 11px;
       text-align: left;
-      border-bottom: 1px solid rgba(37, 51, 79, 0.7);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.055);
       white-space: nowrap;
     }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
     th {
       color: var(--muted);
-      font-size: 0.75rem;
+      font-size: 0.69rem;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.06em;
       font-weight: 600;
+      background: rgba(23, 26, 32, 0.72);
     }
-    td.num, th.num { text-align: right; font-family: var(--mono); }
-    td.wrap { white-space: normal; min-width: 240px; max-width: 520px; }
+    td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums lining-nums; }
+    td.wrap { white-space: normal; min-width: 220px; max-width: 520px; color: var(--text-2); }
+    .row-click { cursor: pointer; transition: background 0.14s ease; }
+    .row-click:hover { background: rgba(45, 212, 191, 0.06) !important; }
+    .row-active { background: rgba(45, 212, 191, 0.11) !important; box-shadow: inset 2px 0 0 var(--accent); }
+    .rank-tag {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-family: var(--mono);
+      font-size: 0.70rem;
+      font-weight: 700;
+      color: var(--text-2);
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+    }
+    .rank-tag.top { color: #99f6e4; border-color: rgba(45, 212, 191, 0.42); background: rgba(45, 212, 191, 0.12); }
+    .sem-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.69rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-2);
+    }
+    .sem-badge.buy, .sem-badge.pos, .sem-badge.ok { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.36); background: rgba(52, 211, 153, 0.1); }
+    .sem-badge.sell, .sem-badge.neg, .sem-badge.danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.38); background: rgba(248, 113, 113, 0.11); }
+    .weight-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 7px; }
+    .mini-w-track { width: 42px; height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; display: inline-block; }
+    .mini-w-fill { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
     .two-col { display: grid; grid-template-columns: 1fr; gap: 14px; }
     @media (min-width: 1120px) {
       .two-col { grid-template-columns: 1fr 1fr; }
     }
-    .empty { color: var(--muted); font-size: 0.86rem; padding: 14px 4px; }
+    .empty { color: var(--muted); font-size: 0.84rem; padding: 16px 12px; text-align: center; }
     .err-banner {
       display: none;
       padding: 10px 14px;
-      border-radius: 8px;
-      background: rgba(239,68,68,0.14);
-      border: 1px solid rgba(239,68,68,0.45);
+      border-radius: 9px;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.42);
       color: #fecaca;
       margin-bottom: 12px;
-      font-size: 0.86rem;
+      font-size: 0.84rem;
     }
+    .chart-wrap { position: relative; width: 100%; }
+    .chart-hit { cursor: crosshair; }
+    .chart-tip {
+      position: absolute;
+      pointer-events: none;
+      display: none;
+      z-index: 20;
+      min-width: 150px;
+      max-width: 260px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(17, 19, 23, 0.94);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      font-size: 0.74rem;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums lining-nums;
+      color: var(--text);
+    }
+    .chart-tip-date { color: var(--muted); font-size: 0.69rem; margin-bottom: 5px; border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+    .chart-tip-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 1.5px 0; }
+    .chart-tip-lbl { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .learn-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
     @media (min-width: 1024px) {
-      .learn-grid { grid-template-columns: 1fr 1.35fr; }
+      .learn-grid { grid-template-columns: 1fr 1.4fr; }
     }
-    .weight-item { margin-bottom: 11px; }
-    .weight-head { display: flex; justify-content: space-between; font-size: 0.84rem; margin-bottom: 4px; }
-    .weight-head .vals { font-family: var(--mono); font-size: 0.82rem; }
+    .weight-item { margin-bottom: 12px; }
+    .weight-head { display: flex; justify-content: space-between; font-size: 0.82rem; margin-bottom: 5px; color: var(--text-2); }
+    .weight-head .vals { font-family: var(--mono); font-size: 0.80rem; color: var(--text); font-variant-numeric: tabular-nums lining-nums; }
     .bar-track {
       position: relative;
-      height: 10px;
-      background: var(--surface-2);
+      height: 8px;
+      background: var(--surface-3);
       border: 1px solid var(--border);
       border-radius: 999px;
       overflow: hidden;
@@ -1023,22 +1384,22 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       bottom: 0;
       width: 2px;
       background: var(--amber);
-      opacity: 0.9;
+      opacity: 0.95;
     }
     .learn-kpis {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-      gap: 10px;
+      gap: 9px;
       margin-bottom: 12px;
     }
     .mini-kpi {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       padding: 10px 12px;
     }
-    .mini-kpi .lbl { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .mini-kpi .val { font-size: 1.15rem; font-weight: 700; font-family: var(--mono); margin-top: 3px; }
+    .mini-kpi .lbl { font-size: 0.68rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.055em; }
+    .mini-kpi .val { font-size: 1.1rem; font-weight: 700; font-family: var(--mono); margin-top: 3px; font-variant-numeric: tabular-nums lining-nums; }
     .chips-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
     .chip-loss {
       display: inline-flex;
@@ -1046,25 +1407,25 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 5px;
       padding: 3px 9px;
       border-radius: 999px;
-      font-size: 0.76rem;
+      font-size: 0.72rem;
       font-family: var(--mono);
-      background: rgba(239,68,68,0.14);
-      border: 1px solid rgba(239,68,68,0.45);
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.4);
       color: #fca5a5;
     }
     .arena-name { display: inline-flex; align-items: center; gap: 8px; }
-    .arena-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .arena-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
     .arena-badge {
       display: inline-block;
       padding: 2px 7px;
       border-radius: 999px;
-      font-size: 0.70rem;
+      font-size: 0.68rem;
       font-weight: 600;
       border: 1px solid var(--border);
       background: var(--surface-2);
-      color: var(--muted);
+      color: var(--text-2);
     }
-    .arena-toggles { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 8px 0; }
+    .arena-toggles { display: flex; flex-wrap: wrap; gap: 7px; margin: 12px 0 8px 0; }
     .arena-toggle {
       display: inline-flex;
       align-items: center;
@@ -1073,25 +1434,28 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--surface-2);
-      font-size: 0.78rem;
+      color: var(--text-2);
+      font-size: 0.75rem;
       cursor: pointer;
       user-select: none;
+      transition: border-color 0.15s ease, color 0.15s ease;
     }
+    .arena-toggle:hover { border-color: var(--border-strong); color: var(--text); }
     .arena-toggle input { margin: 0; accent-color: var(--accent); cursor: pointer; }
     .arena-swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
-    .arena-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px 0; }
+    .arena-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 10px 0; }
     .arena-meta {
       display: flex;
       flex-wrap: wrap;
-      gap: 14px;
+      gap: 10px 14px;
       justify-content: space-between;
       align-items: center;
-      padding: 8px 12px;
+      padding: 9px 13px;
       margin-bottom: 10px;
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       background: var(--surface-2);
       border: 1px solid var(--border);
-      font-size: 0.80rem;
+      font-size: 0.79rem;
       color: var(--muted);
     }
     .intel-select {
@@ -1099,34 +1463,36 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 0.85rem;
+      padding: 6px 11px;
+      font-size: 0.80rem;
       font-weight: 600;
       font-family: var(--mono);
       cursor: pointer;
     }
+    .intel-select:hover { border-color: var(--border-strong); }
     .intel-macro-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-      gap: 9px;
+      gap: 8px;
       margin-bottom: 10px;
     }
     .intel-box {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 11px 13px;
+      border-radius: var(--radius-md);
+      padding: 13px 15px;
     }
     .intel-box h3 {
       margin: 0 0 8px 0;
-      font-size: 0.82rem;
+      font-size: 0.72rem;
+      font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.065em;
       color: var(--accent);
     }
     .intel-num-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
       gap: 10px;
       margin-top: 10px;
     }
@@ -1134,85 +1500,172 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       display: flex;
       justify-content: space-between;
       gap: 8px;
-      font-size: 0.80rem;
-      padding: 3px 0;
-      border-bottom: 1px solid rgba(37, 51, 79, 0.45);
+      font-size: 0.79rem;
+      padding: 4px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+      font-variant-numeric: tabular-nums lining-nums;
     }
     .intel-kv:last-child { border-bottom: none; }
     .intel-kv .k { color: var(--muted); }
-    .intel-kv .v { font-family: var(--mono); font-weight: 600; text-align: right; }
+    .intel-kv .v { font-family: var(--mono); font-weight: 600; text-align: right; color: var(--text); }
     .intel-summary {
-      background: var(--surface-2);
+      background: rgba(23, 26, 32, 0.7);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 9px 12px;
-      font-size: 0.82rem;
-      color: var(--text);
+      border-left: 2px solid var(--accent);
+      border-radius: 7px;
+      padding: 9px 13px;
+      font-size: 0.80rem;
+      color: var(--text-2);
       margin-bottom: 12px;
     }
     .intel-row-click { cursor: pointer; }
-    .intel-row-click:hover { background: rgba(56, 189, 248, 0.08); }
-    .intel-row-active { background: rgba(56, 189, 248, 0.14); }
+    .intel-row-click:hover { background: rgba(45, 212, 191, 0.06) !important; }
+    .intel-row-active { background: rgba(45, 212, 191, 0.11) !important; box-shadow: inset 2px 0 0 var(--accent); }
+    .seg-tabs {
+      display: inline-flex;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 9px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .seg-tabs button { border: none; background: transparent; padding: 5px 10px; border-radius: 6px; font-size: 0.76rem; }
+    .seg-tabs button.active { background: rgba(45, 212, 191, 0.15); color: #99f6e4; }
   </style>
 </head>
 <body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M2 12.5L5.8 8.4L8.7 10.6L14 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="14" cy="4" r="1.6" fill="currentColor"/>
+          </svg>
+        </span>
+        <h1 class="brand-title">QuantBot</h1>
+        <span id="market-pill" class="pill closed"><span class="dot"></span>NYSE —</span>
+        <span class="pill policy">0% ETFs · 100% Acciones US</span>
+      </div>
+      <nav class="jump-nav" aria-label="Secciones del panel">
+        <a href="#arena-section">Arena</a>
+        <a href="#intel-section">Intel</a>
+        <a href="#perf-section">Curvas</a>
+        <a href="#positions-section">Posiciones</a>
+        <a href="#learning-section">Learner</a>
+        <a href="#backtest-section">Backtest</a>
+      </nav>
+      <div class="controls">
+        <a id="link-learn" class="nav-link" href="/learn">Laboratorio Quant</a>
+        <button id="btn-toggle" type="button">Pausar (15s)</button>
+        <button id="btn-refresh" type="button">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Actualizar</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
   <div class="container">
     <div id="err-banner" class="err-banner"></div>
-    <header>
-      <div class="brand">
-        <h1>
-          <span>QuantBot</span>
-          <span id="market-pill" class="pill closed"><span class="dot"></span>NYSE —</span>
-          <span class="pill policy">0% ETFs · 100% Acciones US</span>
-        </h1>
-        <div class="subline">
-          <span id="ny-time">Hora NY: —</span>
-          <span>·</span>
-          <span id="heartbeat-info">Último heartbeat: —</span>
-          <span>·</span>
-          <span id="last-sync">Actualizado: —</span>
-        </div>
+
+    <div class="meta-bar">
+      <div class="subline">
+        <span id="ny-time">Hora NY: —</span>
+        <span>·</span>
+        <span id="heartbeat-info">Último heartbeat: —</span>
+        <span>·</span>
+        <span id="last-sync">Actualizado: —</span>
       </div>
       <div class="badges" id="ip-badges"></div>
-      <div class="controls">
-        <button id="btn-toggle" type="button">Pausar auto-refresh (15s)</button>
-        <button id="btn-refresh" type="button">Actualizar ahora</button>
-      </div>
-    </header>
+    </div>
 
     <div class="hw-strip">
       <div class="hw-items">
-        <span class="hw-item">CPU: <strong id="hw-cpu">—</strong></span>
-        <span class="hw-item">Temp Máx: <strong id="hw-temp">—</strong></span>
-        <span class="hw-item">RAM Sistema: <strong id="hw-sys-ram">—</strong></span>
-        <span class="hw-item">RAM Panel: <strong id="hw-proc-ram">—</strong></span>
-        <span class="hw-item">Load 1m: <strong id="hw-load">—</strong></span>
-        <span class="hw-item">Uptime: <strong id="hw-uptime">—</strong></span>
+        <span class="hw-item">CPU <strong id="hw-cpu">—</strong></span>
+        <span class="hw-item">Temp <strong id="hw-temp">—</strong></span>
+        <span class="hw-item hw-ram-wrap">
+          <span>RAM</span>
+          <span class="hw-ram-track"><span id="hw-ram-bar" class="hw-ram-fill"></span></span>
+          <strong id="hw-sys-ram">—</strong>
+        </span>
+        <span class="hw-item">Panel <strong id="hw-proc-ram">—</strong></span>
+        <span class="hw-item">Load <strong id="hw-load">—</strong></span>
+        <span class="hw-item">Uptime <strong id="hw-uptime">—</strong></span>
       </div>
-      <div class="hw-item">Universo: <strong id="hw-universe">55 acciones</strong></div>
+      <div class="hw-item">Universo <strong id="hw-universe">55 acciones</strong></div>
     </div>
 
-    <section class="kpi-grid" id="kpi-grid">
-      <div class="kpi"><div class="kpi-label">Equity Paper</div><div class="kpi-val" id="kpi-equity">—</div><div class="kpi-sub" id="kpi-pos-count">—</div></div>
-      <div class="kpi"><div class="kpi-label">Rentabilidad Paper</div><div class="kpi-val" id="kpi-return">—</div><div class="kpi-sub" id="kpi-init-cap">—</div></div>
-      <div class="kpi"><div class="kpi-label">Efectivo Libre</div><div class="kpi-val" id="kpi-cash">—</div><div class="kpi-sub" id="kpi-last-reb">—</div></div>
-      <div class="kpi"><div class="kpi-label">Exposición Bruta</div><div class="kpi-val" id="kpi-exposure">—</div><div class="kpi-sub" id="kpi-pos-val">—</div></div>
-      <div class="kpi"><div class="kpi-label">Drawdown Actual</div><div class="kpi-val" id="kpi-dd">—</div><div class="kpi-sub" id="kpi-peak-eq">—</div></div>
-      <div class="kpi"><div class="kpi-label">CAGR Backtest Base</div><div class="kpi-val" id="kpi-bt-cagr">—</div><div class="kpi-sub" id="kpi-bt-comp">vs S&amp;P 500 — · Obj 10%</div></div>
-      <div class="kpi"><div class="kpi-label">Sharpe (Base)</div><div class="kpi-val" id="kpi-bt-sharpe">—</div><div class="kpi-sub" id="kpi-bt-calmar">—</div></div>
-      <div class="kpi"><div class="kpi-label">Max Drawdown (Base)</div><div class="kpi-val" id="kpi-bt-mdd">—</div><div class="kpi-sub" id="kpi-bt-win">—</div></div>
+    <section class="bento-hero" id="kpi-grid">
+      <div class="hero-card">
+        <div class="hero-top">
+          <div>
+            <span class="eyebrow accent">Paper Live · Cuenta Principal</span>
+            <div class="hero-eq" id="kpi-equity">—</div>
+          </div>
+          <div class="hero-ret-pill" id="kpi-return">—</div>
+        </div>
+        <div class="hero-meta-row">
+          <span id="kpi-init-cap">—</span>
+          <span>·</span>
+          <span id="kpi-pos-count">—</span>
+          <span>·</span>
+          <span id="kpi-last-reb">—</span>
+        </div>
+        <div class="alloc-block">
+          <div class="alloc-labels">
+            <span>Exposición <strong id="kpi-exposure">—</strong> (<span id="kpi-pos-val">—</span>)</span>
+            <span>Libre <strong id="kpi-cash">—</strong></span>
+          </div>
+          <div class="alloc-track">
+            <div id="alloc-bar-invested" class="alloc-fill"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-bento-grid">
+        <div class="kpi">
+          <span class="eyebrow">Riesgo Live</span>
+          <div class="kpi-label">Drawdown Actual</div>
+          <div class="kpi-val" id="kpi-dd">—</div>
+          <div class="kpi-sub" id="kpi-peak-eq">—</div>
+        </div>
+        <div class="kpi bt-card">
+          <span class="eyebrow">Backtest Base</span>
+          <div class="kpi-label">CAGR Histórico</div>
+          <div class="kpi-val" id="kpi-bt-cagr">—</div>
+          <div class="kpi-sub" id="kpi-bt-comp">vs S&amp;P 500 — · Obj 10%</div>
+        </div>
+        <div class="kpi bt-card">
+          <span class="eyebrow">Backtest Base</span>
+          <div class="kpi-label">Sharpe Convencional</div>
+          <div class="kpi-val" id="kpi-bt-sharpe">—</div>
+          <div class="kpi-sub" id="kpi-bt-calmar">—</div>
+        </div>
+        <div class="kpi bt-card">
+          <span class="eyebrow">Backtest Base</span>
+          <div class="kpi-label">Max Drawdown</div>
+          <div class="kpi-val" id="kpi-bt-mdd">—</div>
+          <div class="kpi-sub" id="kpi-bt-win">—</div>
+        </div>
+      </div>
     </section>
 
     <section class="card" id="arena-section">
       <div class="card-head">
-        <h2 class="card-title" id="arena-title">Quant Arena — 6 Estrategias Compitiendo ($3,000 c/u · 0% ETFs)</h2>
+        <div class="card-title-group">
+          <span class="eyebrow">Arena Paper &amp; Backtest</span>
+          <h2 class="card-title" id="arena-title">Quant Arena — 6 Estrategias Compitiendo ($3,000 c/u · 0% ETFs)</h2>
+        </div>
         <span class="subline" id="arena-status">Sin datos arena todavía</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Estrategia</th><th class="num">Equity Paper $</th><th class="num">PnL Paper %</th>
+              <th>#</th><th>Estrategia</th><th class="num">Equity Paper $</th><th class="num">PnL Paper %</th>
               <th class="num">Pos.</th><th class="num">CAGR 10a</th><th class="num">Sharpe</th>
               <th class="num">MaxDD</th><th class="num">Calmar</th><th class="num">2022</th>
               <th class="num">2024</th><th class="num">Trades</th>
@@ -1253,7 +1706,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="card" id="intel-section">
       <div class="card-head">
-        <h2 class="card-title">Inteligencia Quant: Macroeconomía, Gammas (GEX), Orderflow y Pivotes</h2>
+        <div class="card-title-group">
+          <span class="eyebrow">Estructura de Mercado</span>
+          <h2 class="card-title">Inteligencia Quant: Macroeconomía, Gammas (GEX), Orderflow y Pivotes</h2>
+        </div>
         <div class="controls">
           <span class="subline" id="intel-updated">Sin snapshot quant_intel.json todavía</span>
           <select id="intel-symbol-select" class="intel-select" aria-label="Seleccionar acción">
@@ -1265,8 +1721,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="intel-macro-panel"></div>
 
       <div class="intel-box" style="margin-top:10px;">
-        <div class="card-head" style="margin-bottom:6px;">
-          <h3 style="margin:0;" id="intel-sym-header">Panel Microestructura y Gammas (GEX)</h3>
+        <div class="card-head" style="margin-bottom:8px;">
+          <h3 style="margin:0;color:var(--text);font-size:0.88rem;letter-spacing:-0.01em;text-transform:none;" id="intel-sym-header">Panel Microestructura y Gammas (GEX)</h3>
           <span class="subline" id="intel-sym-badge">—</span>
         </div>
         <div id="intel-gex-chart"></div>
@@ -1275,8 +1731,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div style="margin-top:14px;">
-        <div class="card-head" style="margin-bottom:6px;">
-          <h3 style="margin:0;font-size:0.88rem;color:var(--text);">Radar Multi-Acción (Click en una fila para inspeccionar)</h3>
+        <div class="card-head" style="margin-bottom:8px;">
+          <div class="card-title-group">
+            <span class="eyebrow">Radar</span>
+            <h3 style="margin:0;font-size:0.88rem;color:var(--text);">Multi-Acción (click en una fila para inspeccionar)</h3>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -1294,11 +1753,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </section>
 
-    <section class="charts-grid">
+    <section class="charts-grid" id="perf-section">
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title" id="eq-chart-title">Crecimiento de Capital (Backtest Base vs S&amp;P 500 vs Objetivo 10% vs Stress -2.5%)</h2>
-          <div class="controls">
+          <div class="card-title-group">
+            <span class="eyebrow">Rendimiento Histórico</span>
+            <h2 class="card-title" id="eq-chart-title">Crecimiento de Capital (Backtest Base vs S&amp;P 500 vs Objetivo 10% vs Stress -2.5%)</h2>
+          </div>
+          <div class="seg-tabs">
             <button id="tab-bt" class="active" type="button">Backtest Base</button>
             <button id="tab-live" type="button">Curva Paper Live</button>
           </div>
@@ -1307,20 +1769,33 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="charts-two">
-        <div class="card">
-          <div class="card-head"><h2 class="card-title">Curva Drawdown (%) · Estrategia vs S&amp;P 500</h2></div>
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-head">
+            <div class="card-title-group">
+              <span class="eyebrow">Riesgo Relativo</span>
+              <h2 class="card-title">Curva Drawdown (%) · Estrategia vs S&amp;P 500</h2>
+            </div>
+          </div>
           <div id="chart-drawdown"></div>
         </div>
-        <div class="card">
-          <div class="card-head"><h2 class="card-title">Rentabilidad Anual (2018–2026) · Estrategia vs S&amp;P 500 (+10%)</h2></div>
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-head">
+            <div class="card-title-group">
+              <span class="eyebrow">Consistencia Anual</span>
+              <h2 class="card-title">Rentabilidad Anual (2018–2026) · Estrategia vs S&amp;P 500 (+10%)</h2>
+            </div>
+          </div>
           <div id="chart-annual"></div>
         </div>
       </div>
     </section>
 
-    <section class="card">
+    <section class="card" id="positions-section">
       <div class="card-head">
-        <h2 class="card-title">Posiciones Abiertas Paper Trading</h2>
+        <div class="card-title-group">
+          <span class="eyebrow">Cartera en Vivo</span>
+          <h2 class="card-title">Posiciones Abiertas Paper Trading</h2>
+        </div>
         <span class="subline" id="positions-summary">0 posiciones activas</span>
       </div>
       <div class="table-wrap">
@@ -1328,7 +1803,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           <thead>
             <tr>
               <th>Ticker</th><th>Sector</th><th class="num">Acciones</th>
-              <th class="num">Precio Entrada</th><th class="num">Precio Actual</th>
+              <th class="num">Entrada</th><th class="num">Actual</th>
               <th class="num">Valor $</th><th class="num">Peso %</th>
               <th class="num">PnL $</th><th class="num">PnL %</th>
               <th class="num">Máximo</th><th class="num">Stop Est. / Dist.</th>
@@ -1341,7 +1816,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="card" id="learning-section">
       <div class="card-head">
-        <h2 class="card-title">Motor de Aprendizaje y Automejora (Medio/Largo Plazo)</h2>
+        <div class="card-title-group">
+          <span class="eyebrow">Motor Adaptativo</span>
+          <h2 class="card-title">Aprendizaje IC y Automejora (Medio/Largo Plazo)</h2>
+        </div>
         <span class="subline" id="learn-source">Fuente: —</span>
       </div>
       <div class="learn-grid">
@@ -1352,15 +1830,15 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <div>
           <div class="learn-kpis">
             <div class="mini-kpi">
-              <div class="lbl">Stop Dinámico (%)</div>
+              <div class="lbl">Stop Dinámico</div>
               <div class="val" id="learn-stop">—</div>
             </div>
             <div class="mini-kpi">
-              <div class="lbl">Whipsaws evitados vs Caídas frenadas</div>
+              <div class="lbl">Whipsaws vs Caídas Frenadas</div>
               <div class="val" id="learn-whipsaw">—</div>
             </div>
             <div class="mini-kpi">
-              <div class="lbl">Post-mortems analizados</div>
+              <div class="lbl">Post-mortems</div>
               <div class="val" id="learn-total">—</div>
             </div>
           </div>
@@ -1368,7 +1846,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
             <table>
               <thead>
                 <tr>
-                  <th>Fecha</th><th>Símbolo</th><th>Categoría</th><th class="num">Retorno post-21d</th><th>Lección</th>
+                  <th>Fecha</th><th>Símbolo</th><th>Categoría</th><th class="num">Post-21d</th><th>Lección</th>
                 </tr>
               </thead>
               <tbody id="tbl-postmortems"></tbody>
@@ -1378,14 +1856,19 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </section>
 
-    <section class="card">
-      <div class="card-head"><h2 class="card-title">Resultados Backtest, Walk-Forward y Stress Tests</h2></div>
+    <section class="card" id="backtest-section">
+      <div class="card-head">
+        <div class="card-title-group">
+          <span class="eyebrow">Auditoría Histórica</span>
+          <h2 class="card-title">Resultados Backtest, Subperiodos y Stress Tests</h2>
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>Escenario</th><th>Periodo</th><th class="num">CAGR</th>
-              <th class="num">Retorno Total</th><th class="num">Vol. Anual</th>
+              <th class="num">Ret. Total</th><th class="num">Vol. Anual</th>
               <th class="num">Sharpe</th><th class="num">Sortino</th>
               <th class="num">Max DD</th><th class="num">Calmar</th>
               <th class="num">Win Rate</th><th class="num">Trades</th>
@@ -1398,7 +1881,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div class="two-col">
       <section class="card">
-        <div class="card-head"><h2 class="card-title">Últimas Órdenes Ejecutadas (Fills)</h2></div>
+        <div class="card-head">
+          <div class="card-title-group">
+            <span class="eyebrow">Ejecución y Fricción</span>
+            <h2 class="card-title">Últimas Órdenes Ejecutadas (Fills)</h2>
+          </div>
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1413,7 +1901,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </section>
 
       <section class="card">
-        <div class="card-head"><h2 class="card-title">Alertas RSS de Noticias</h2></div>
+        <div class="card-head">
+          <div class="card-title-group">
+            <span class="eyebrow">Riesgo de Noticias</span>
+            <h2 class="card-title">Alertas RSS de Noticias</h2>
+          </div>
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1498,7 +1991,48 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
       function emptySvg(msg, h) {
         return '<svg viewBox="0 0 720 ' + h + '" style="width:100%;height:' + h + 'px;display:block">' +
-          '<text x="360" y="' + (h / 2) + '" text-anchor="middle" fill="#8fa3c4" font-size="13">' + esc(msg) + '</text></svg>';
+          '<text x="360" y="' + (h / 2) + '" text-anchor="middle" fill="#7c8596" font-size="12.5" font-family="system-ui,sans-serif">' + esc(msg) + '</text></svg>';
+      }
+
+      function attachLineTooltip(host, meta) {
+        const hit = host.querySelector(".chart-hit");
+        const tip = host.querySelector(".chart-tip");
+        const xhair = host.querySelector(".chart-xhair");
+        const svg = host.querySelector("svg");
+        if (!hit || !tip || !xhair || !svg || !meta || !meta.dates || !meta.dates.length) return;
+
+        hit.addEventListener("mousemove", function (ev) {
+          const rect = svg.getBoundingClientRect();
+          if (!rect.width) return;
+          const svgX = ((ev.clientX - rect.left) / rect.width) * meta.w;
+          const n = meta.dates.length;
+          const rawIdx = n === 1 ? 0 : Math.round(((svgX - meta.pl) / Math.max(1, meta.pw)) * (n - 1));
+          const idx = Math.max(0, Math.min(n - 1, rawIdx));
+          const cx = meta.pl + (meta.pw * idx) / Math.max(1, n - 1);
+          xhair.setAttribute("x1", cx.toFixed(1));
+          xhair.setAttribute("x2", cx.toFixed(1));
+          xhair.setAttribute("opacity", "1");
+
+          const rows = meta.series.map(function (s) {
+            const val = s.vals && idx < s.vals.length ? s.vals[idx] : null;
+            const formatted = meta.fmt(val);
+            return '<div class="chart-tip-row">' +
+              '<span class="chart-tip-lbl"><span class="arena-dot" style="background:' + esc(s.color) + ';width:7px;height:7px"></span>' + esc(s.label) + '</span>' +
+              '<strong>' + esc(formatted) + '</strong></div>';
+          }).join("");
+          tip.innerHTML = '<div class="chart-tip-date">' + esc(String(meta.dates[idx]).slice(0, 16)) + '</div>' + rows;
+          tip.style.display = "block";
+
+          const pxLeft = ev.clientX - rect.left;
+          const tipW = tip.offsetWidth || 170;
+          const placeLeft = pxLeft + 16 + tipW > rect.width ? (pxLeft - tipW - 14) : (pxLeft + 14);
+          tip.style.left = Math.max(4, placeLeft) + "px";
+          tip.style.top = "10px";
+        });
+        hit.addEventListener("mouseleave", function () {
+          xhair.setAttribute("opacity", "0");
+          tip.style.display = "none";
+        });
       }
 
       function fmtCap(v) {
@@ -1518,12 +2052,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           titleEl.textContent = "Curva Paper Trading Live (Equity History)";
           const hist = data.equity_history || [];
           if (!hist.length) {
-            host.innerHTML = emptySvg("Sin puntos en equity_history todavía (ejecuta daemon o run-once)", 250);
+            host.innerHTML = emptySvg("Sin puntos en equity_history todavía (ejecuta daemon o run-once)", 256);
             return;
           }
           const dates = hist.map(p => String(p.timestamp).slice(0, 16).replace("T", " "));
           const eq = hist.map(p => Number(p.equity));
-          drawLineSvg(host, dates, [{ label: "Equity Paper ($)", vals: eq, color: "#38bdf8", dash: "" }], true);
+          drawLineSvg(host, dates, [{ label: "Equity Paper ($)", vals: eq, color: "#2dd4bf", dash: "" }], true);
           return;
         }
 
@@ -1532,20 +2066,20 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const base = curves.base || {};
         const dates = base.dates || [];
         if (!dates.length || !(base.equity || []).length) {
-          host.innerHTML = emptySvg("Ejecuta backtest para generar curvas históricas de " + capStr, 250);
+          host.innerHTML = emptySvg("Ejecuta backtest para generar curvas históricas de " + capStr, 256);
           return;
         }
         const series = [
-          { label: "Estrategia Base", vals: base.equity || [], color: "#38bdf8", dash: "" },
-          { label: "S&P 500", vals: (curves.benchmark_sp500 && curves.benchmark_sp500.equity) || [], color: "#94a3b8", dash: "" },
-          { label: "Objetivo 10%", vals: (curves.hurdle_10pct && curves.hurdle_10pct.equity) || [], color: "#f59e0b", dash: "5,4" },
-          { label: "Stress -2.5%", vals: (curves.stress_survivorship && curves.stress_survivorship.equity) || [], color: "#c084fc", dash: "4,4" }
+          { label: "Estrategia Base", vals: base.equity || [], color: "#2dd4bf", dash: "" },
+          { label: "S&P 500", vals: (curves.benchmark_sp500 && curves.benchmark_sp500.equity) || [], color: "#8c96a6", dash: "" },
+          { label: "Objetivo 10%", vals: (curves.hurdle_10pct && curves.hurdle_10pct.equity) || [], color: "#fbbf24", dash: "5,4" },
+          { label: "Stress -2.5%", vals: (curves.stress_survivorship && curves.stress_survivorship.equity) || [], color: "#a78bfa", dash: "4,4" }
         ].filter(s => s.vals.length > 0);
         drawLineSvg(host, dates, series, false);
       }
 
       function drawLineSvg(host, dates, series, isLive) {
-        const w = 740, h = 250, pl = 66, pr = 18, pt = 28, pb = 32;
+        const w = 780, h = 260, pl = 66, pr = 18, pt = 30, pb = 32;
         const pw = w - pl - pr, ph = h - pt - pb;
         const all = [];
         series.forEach(s => s.vals.forEach(v => { if (isFinite(v)) all.push(v); }));
@@ -1554,16 +2088,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         let ymax = Math.max.apply(null, all) * 1.04;
         if (ymax <= ymin) ymax = ymin + 1000;
 
-        let out = ['<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        let out = ['<div class="chart-wrap"><svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        out.push('<defs><linearGradient id="grad-eq-primary" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="' + esc(series[0].color) + '" stop-opacity="0.22"/><stop offset="100%" stop-color="' + esc(series[0].color) + '" stop-opacity="0.01"/></linearGradient></defs>');
         for (let step = 0; step < 5; step++) {
           const frac = step / 4;
           const yv = ymin + (ymax - ymin) * frac;
           const yp = pt + ph - frac * ph;
-          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="#25334f" stroke-dasharray="3,3"/>');
+          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="rgba(255,255,255,0.06)"/>');
           const lbl = ymax < 20000
             ? ("$" + Math.round(yv).toLocaleString("en-US"))
             : (isLive ? ("$" + (yv / 1000).toFixed(1) + "k") : ("$" + Math.round(yv / 1000) + "k"));
-          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + lbl + '</text>');
+          out.push('<text x="' + (pl - 9) + '" y="' + (yp + 3.5).toFixed(1) + '" text-anchor="end" fill="#7c8596" font-size="10" font-family="monospace">' + lbl + '</text>');
         }
         const n = dates.length;
         if (n >= 1) {
@@ -1571,25 +2106,47 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           idxs.forEach((idx, k) => {
             const anchor = k === 0 ? "start" : (k === idxs.length - 1 ? "end" : "middle");
             const xp = pl + (pw * idx) / Math.max(1, n - 1);
-            out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 9) + '" text-anchor="' + anchor + '" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(dates[idx].slice(0, 16)) + '</text>');
+            out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 9) + '" text-anchor="' + anchor + '" fill="#7c8596" font-size="10" font-family="monospace">' + esc(dates[idx].slice(0, 16)) + '</text>');
           });
         }
-        series.forEach(s => {
+        if (series.length) {
+          const pVals = series[0].vals.slice(0, Math.min(n, series[0].vals.length));
+          const pPts = polylinePoints(pVals, pl, pt, pw, ph, ymin, ymax);
+          if (pPts && pVals.length >= 2) {
+            const lastX = (pl + (pw * (pVals.length - 1)) / Math.max(1, n - 1)).toFixed(1);
+            const baseY = (pt + ph).toFixed(1);
+            out.push('<polygon fill="url(#grad-eq-primary)" points="' + pl + ',' + baseY + ' ' + pPts + ' ' + lastX + ',' + baseY + '"/>');
+          }
+        }
+        series.forEach((s, sIdx) => {
           const len = Math.min(n, s.vals.length);
-          const pts = polylinePoints(s.vals.slice(0, len), pl, pt, pw, ph, ymin, ymax);
+          const valsSlice = s.vals.slice(0, len);
+          const pts = polylinePoints(valsSlice, pl, pt, pw, ph, ymin, ymax);
           if (pts) {
             const dAttr = s.dash ? ' stroke-dasharray="' + s.dash + '"' : "";
-            out.push('<polyline fill="none" stroke="' + s.color + '" stroke-width="2.1"' + dAttr + ' points="' + pts + '"/>');
+            out.push('<polyline fill="none" stroke="' + esc(s.color) + '" stroke-width="' + (sIdx === 0 ? "2.3" : "1.7") + '" stroke-linecap="round" stroke-linejoin="round"' + dAttr + ' points="' + pts + '"/>');
+            if (sIdx === 0 && len >= 1) {
+              const lastVal = valsSlice[len - 1];
+              if (isFinite(lastVal)) {
+                const span = ymax > ymin ? (ymax - ymin) : 1;
+                const ex = pl + (pw * (len - 1)) / Math.max(1, n - 1);
+                const ey = pt + ph - ((lastVal - ymin) / span) * ph;
+                out.push('<circle cx="' + ex.toFixed(1) + '" cy="' + ey.toFixed(1) + '" r="3.4" fill="' + esc(s.color) + '" stroke="#090a0c" stroke-width="1.5"/>');
+              }
+            }
           }
         });
+        out.push('<line class="chart-xhair" x1="' + pl + '" y1="' + pt + '" x2="' + pl + '" y2="' + (pt + ph) + '" stroke="rgba(255,255,255,0.28)" stroke-dasharray="3,3" opacity="0"/>');
         let lx = pl;
         series.forEach(s => {
-          out.push('<rect x="' + lx + '" y="9" width="12" height="3" fill="' + s.color + '"/>');
-          out.push('<text x="' + (lx + 16) + '" y="14" fill="#e6edf7" font-size="10.5">' + esc(s.label) + '</text>');
+          out.push('<rect x="' + lx + '" y="10" width="12" height="3" rx="1.5" fill="' + esc(s.color) + '"/>');
+          out.push('<text x="' + (lx + 16) + '" y="14.5" fill="#c5cbd6" font-size="10.5">' + esc(s.label) + '</text>');
           lx += Math.max(115, s.label.length * 6.5 + 34);
         });
-        out.push("</svg>");
+        out.push('<rect class="chart-hit" x="' + pl + '" y="' + pt + '" width="' + pw + '" height="' + ph + '" fill="transparent"/>');
+        out.push('</svg><div class="chart-tip"></div></div>');
         host.innerHTML = out.join("");
+        attachLineTooltip(host, { w: w, pl: pl, pw: pw, dates: dates, series: series, fmt: fmtUsd });
       }
 
       function renderDrawdownChart(data) {
@@ -1601,10 +2158,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const sdd = base.drawdown || [];
         const bdd = bench.drawdown || [];
         if (!dates.length || !sdd.length) {
-          host.innerHTML = emptySvg("Sin serie de drawdown disponible", 220);
+          host.innerHTML = emptySvg("Sin serie de drawdown disponible", 224);
           return;
         }
-        const w = 680, h = 220, pl = 52, pr = 16, pt = 26, pb = 30;
+        const w = 680, h = 224, pl = 52, pr = 16, pt = 28, pb = 30;
         const pw = w - pl - pr, ph = h - pt - pb;
         const minLen = bdd.length ? Math.min(dates.length, sdd.length, bdd.length) : Math.min(dates.length, sdd.length);
         const sSlice = sdd.slice(0, minLen);
@@ -1612,31 +2169,37 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const ymin = Math.min(-0.05, Math.min.apply(null, sSlice.concat(bSlice))) * 1.1;
         const ymax = 0.0;
 
-        let out = ['<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        let out = ['<div class="chart-wrap"><svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        out.push('<defs><linearGradient id="grad-dd-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f87171" stop-opacity="0.04"/><stop offset="100%" stop-color="#f87171" stop-opacity="0.28"/></linearGradient></defs>');
         for (let step = 0; step < 4; step++) {
           const frac = step / 3;
           const yv = ymin + (ymax - ymin) * frac;
           const yp = pt + ph - frac * ph;
-          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="#25334f" stroke-dasharray="3,3"/>');
-          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + (yv * 100).toFixed(0) + '%</text>');
+          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="rgba(255,255,255,0.06)"/>');
+          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 3.5).toFixed(1) + '" text-anchor="end" fill="#7c8596" font-size="10" font-family="monospace">' + (yv * 100).toFixed(0) + '%</text>');
         }
         [0, Math.floor(minLen / 2), minLen - 1].forEach((idx, k) => {
           const anchor = k === 0 ? "start" : (k === 2 ? "end" : "middle");
           const xp = pl + (pw * idx) / Math.max(1, minLen - 1);
-          out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 8) + '" text-anchor="' + anchor + '" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(dates[idx].slice(0, 10)) + '</text>');
+          out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 8) + '" text-anchor="' + anchor + '" fill="#7c8596" font-size="10" font-family="monospace">' + esc(dates[idx].slice(0, 10)) + '</text>');
         });
         if (bSlice.length) {
-          out.push('<polyline fill="none" stroke="#94a3b8" stroke-width="1.7" points="' + polylinePoints(bSlice, pl, pt, pw, ph, ymin, ymax) + '"/>');
+          out.push('<polyline fill="none" stroke="#8c96a6" stroke-width="1.5" stroke-dasharray="4,3" stroke-linecap="round" stroke-linejoin="round" points="' + polylinePoints(bSlice, pl, pt, pw, ph, ymin, ymax) + '"/>');
         }
         const sPts = polylinePoints(sSlice, pl, pt, pw, ph, ymin, ymax);
-        out.push('<polygon fill="#ef4444" fill-opacity="0.16" points="' + pl + ',' + pt + ' ' + sPts + ' ' + (pl + pw).toFixed(1) + ',' + pt + '"/>');
-        out.push('<polyline fill="none" stroke="#ef4444" stroke-width="2" points="' + sPts + '"/>');
-        out.push('<rect x="' + pl + '" y="8" width="12" height="3" fill="#ef4444"/><text x="' + (pl + 16) + '" y="13" fill="#e6edf7" font-size="10.5">Estrategia DD</text>');
+        out.push('<polygon fill="url(#grad-dd-fill)" points="' + pl + ',' + pt + ' ' + sPts + ' ' + (pl + pw).toFixed(1) + ',' + pt + '"/>');
+        out.push('<polyline fill="none" stroke="#f87171" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="' + sPts + '"/>');
+        out.push('<line class="chart-xhair" x1="' + pl + '" y1="' + pt + '" x2="' + pl + '" y2="' + (pt + ph) + '" stroke="rgba(255,255,255,0.28)" stroke-dasharray="3,3" opacity="0"/>');
+        out.push('<rect x="' + pl + '" y="9" width="12" height="3" rx="1.5" fill="#f87171"/><text x="' + (pl + 16) + '" y="13.5" fill="#c5cbd6" font-size="10.5">Estrategia DD</text>');
         if (bSlice.length) {
-          out.push('<rect x="' + (pl + 115) + '" y="8" width="12" height="3" fill="#94a3b8"/><text x="' + (pl + 131) + '" y="13" fill="#e6edf7" font-size="10.5">S&amp;P 500 DD</text>');
+          out.push('<rect x="' + (pl + 118) + '" y="9" width="12" height="3" rx="1.5" fill="#8c96a6"/><text x="' + (pl + 134) + '" y="13.5" fill="#c5cbd6" font-size="10.5">S&amp;P 500 DD</text>');
         }
-        out.push("</svg>");
+        out.push('<rect class="chart-hit" x="' + pl + '" y="' + pt + '" width="' + pw + '" height="' + ph + '" fill="transparent"/>');
+        out.push('</svg><div class="chart-tip"></div></div>');
         host.innerHTML = out.join("");
+        const tipSeries = [{ label: "Estrategia DD", vals: sSlice, color: "#f87171" }];
+        if (bSlice.length) tipSeries.push({ label: "S&P 500 DD", vals: bSlice, color: "#8c96a6" });
+        attachLineTooltip(host, { w: w, pl: pl, pw: pw, dates: dates.slice(0, minLen), series: tipSeries, fmt: v => fmtPct(v, 2) });
       }
 
       function renderAnnualChart(data) {
@@ -1646,7 +2209,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const bAnn = (metrics.benchmark_sp500 && metrics.benchmark_sp500.annual_returns) || {};
         const years = Array.from(new Set(Object.keys(sAnn).concat(Object.keys(bAnn)))).sort();
         if (!years.length) {
-          host.innerHTML = emptySvg("Sin retornos anuales 2018–2026 disponibles", 220);
+          host.innerHTML = emptySvg("Sin retornos anuales 2018–2026 disponibles", 224);
           return;
         }
         const vals = years.map(y => Number(sAnn[y] || 0)).concat(years.map(y => Number(bAnn[y] || 0))).concat([0.10, -0.10]);
@@ -1656,7 +2219,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         if (ymax < 0.15) ymax = 0.15;
         const span = ymax - ymin;
 
-        const w = 680, h = 220, pl = 52, pr = 16, pt = 26, pb = 30;
+        const w = 680, h = 224, pl = 52, pr = 36, pt = 28, pb = 30;
         const pw = w - pl - pr, ph = h - pt - pb;
         const yPx = v => pt + ph - ((v - ymin) / span) * ph;
 
@@ -1664,27 +2227,30 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         [-0.20, 0.0, 0.10, 0.20, 0.40].forEach(tick => {
           if (tick >= ymin && tick <= ymax) {
             const yp = yPx(tick);
-            out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="#25334f" stroke-dasharray="3,3"/>');
-            out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + Math.round(tick * 100) + '%</text>');
+            out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="rgba(255,255,255,0.06)"/>');
+            out.push('<text x="' + (pl - 8) + '" y="' + (yp + 3.5).toFixed(1) + '" text-anchor="end" fill="#7c8596" font-size="10" font-family="monospace">' + Math.round(tick * 100) + '%</text>');
           }
         });
-        out.push('<line x1="' + pl + '" y1="' + yPx(0).toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yPx(0).toFixed(1) + '" stroke="#64748b" stroke-width="1"/>');
-        out.push('<line x1="' + pl + '" y1="' + yPx(0.10).toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yPx(0.10).toFixed(1) + '" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="5,4"/>');
+        out.push('<line x1="' + pl + '" y1="' + yPx(0).toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yPx(0).toFixed(1) + '" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>');
+        const y10 = yPx(0.10);
+        out.push('<line x1="' + pl + '" y1="' + y10.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + y10.toFixed(1) + '" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="5,4"/>');
+        out.push('<rect x="' + (w - pr + 3) + '" y="' + (y10 - 8).toFixed(1) + '" width="29" height="15" rx="4" fill="rgba(251,191,36,0.16)" stroke="rgba(251,191,36,0.4)"/>');
+        out.push('<text x="' + (w - pr + 17.5).toFixed(1) + '" y="' + (y10 + 3).toFixed(1) + '" text-anchor="middle" fill="#fcd34d" font-size="9" font-family="monospace" font-weight="700">10%</text>');
 
         const gw = pw / Math.max(1, years.length);
         const bw = Math.min(20, gw * 0.34);
         years.forEach((yr, i) => {
           const cx = pl + (i + 0.5) * gw;
-          [{ off: -bw - 1.5, val: Number(sAnn[yr] || 0), col: "#38bdf8" }, { off: 1.5, val: Number(bAnn[yr] || 0), col: "#94a3b8" }].forEach(b => {
+          [{ off: -bw - 1.5, val: Number(sAnn[yr] || 0), col: "#2dd4bf", lbl: "Estrategia" }, { off: 1.5, val: Number(bAnn[yr] || 0), col: "#64748b", lbl: "S&P 500" }].forEach(b => {
             const ty = yPx(Math.max(0, b.val));
             const by = yPx(Math.min(0, b.val));
-            out.push('<rect x="' + (cx + b.off).toFixed(1) + '" y="' + ty.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, by - ty).toFixed(1) + '" rx="2" fill="' + b.col + '"/>');
+            out.push('<rect x="' + (cx + b.off).toFixed(1) + '" y="' + ty.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, by - ty).toFixed(1) + '" rx="2.5" fill="' + b.col + '" fill-opacity="0.9"><title>' + esc(yr) + ' · ' + esc(b.lbl) + ': ' + esc(fmtPct(b.val, 2)) + '</title></rect>');
           });
-          out.push('<text x="' + cx.toFixed(1) + '" y="' + (h - 8) + '" text-anchor="middle" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(yr) + '</text>');
+          out.push('<text x="' + cx.toFixed(1) + '" y="' + (h - 8) + '" text-anchor="middle" fill="#7c8596" font-size="10" font-family="monospace">' + esc(yr) + '</text>');
         });
-        out.push('<rect x="' + pl + '" y="8" width="10" height="10" rx="2" fill="#38bdf8"/><text x="' + (pl + 14) + '" y="16" fill="#e6edf7" font-size="10.5">Estrategia</text>');
-        out.push('<rect x="' + (pl + 85) + '" y="8" width="10" height="10" rx="2" fill="#94a3b8"/><text x="' + (pl + 99) + '" y="16" fill="#e6edf7" font-size="10.5">S&amp;P 500</text>');
-        out.push('<line x1="' + (pl + 165) + '" y1="13" x2="' + (pl + 183) + '" y2="13" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4,3"/><text x="' + (pl + 188) + '" y="16" fill="#e6edf7" font-size="10.5">Objetivo 10%</text>');
+        out.push('<rect x="' + pl + '" y="9" width="10" height="8" rx="2" fill="#2dd4bf"/><text x="' + (pl + 14) + '" y="16" fill="#c5cbd6" font-size="10.5">Estrategia</text>');
+        out.push('<rect x="' + (pl + 88) + '" y="9" width="10" height="8" rx="2" fill="#64748b"/><text x="' + (pl + 102) + '" y="16" fill="#c5cbd6" font-size="10.5">S&amp;P 500</text>');
+        out.push('<line x1="' + (pl + 168) + '" y1="13" x2="' + (pl + 186) + '" y2="13" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4,3"/><text x="' + (pl + 191) + '" y="16" fill="#c5cbd6" font-size="10.5">Objetivo 10%</text>');
         out.push("</svg>");
         host.innerHTML = out.join("");
       }
@@ -1698,6 +2264,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         } else {
           posBody.innerHTML = positions.map(p => {
             const c = clsSign(p.unrealized_pnl);
+            const wPct = Math.max(0, Math.min(100, Number(p.weight_pct || 0) * 100));
             return '<tr>' +
               '<td><strong>' + esc(p.symbol) + '</strong></td>' +
               '<td>' + esc(p.sector) + '</td>' +
@@ -1705,11 +2272,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
               '<td class="num">' + fmtUsd(p.avg_cost) + '</td>' +
               '<td class="num">' + fmtUsd(p.last_price) + '</td>' +
               '<td class="num">' + fmtUsd(p.market_value) + '</td>' +
-              '<td class="num">' + fmtPct(p.weight_pct, 1) + '</td>' +
+              '<td class="num"><span class="weight-cell"><span class="mini-w-track"><span class="mini-w-fill" style="width:' + wPct.toFixed(1) + '%"></span></span>' + fmtPct(p.weight_pct, 1) + '</span></td>' +
               '<td class="num ' + c + '">' + fmtUsd(p.unrealized_pnl) + '</td>' +
               '<td class="num ' + c + '">' + fmtPct(p.unrealized_pnl_pct, 2) + '</td>' +
               '<td class="num">' + fmtUsd(p.peak_price) + '</td>' +
-              '<td class="num">' + fmtUsd(p.stop_floor_est) + ' (' + fmtPct(p.dist_to_stop_pct, 1) + ')</td>' +
+              '<td class="num">' + fmtUsd(p.stop_floor_est) + ' <span style="color:var(--muted)">(' + fmtPct(p.dist_to_stop_pct, 1) + ')</span></td>' +
               '</tr>';
           }).join("");
         }
@@ -1734,7 +2301,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
               '<td class="num neg">' + fmtPct(m.max_drawdown, 2) + '</td>' +
               '<td class="num">' + fmtNum(m.calmar, 2) + '</td>' +
               '<td class="num">' + fmtPct(m.win_rate, 1) + '</td>' +
-              '<td class="num">' + esc(m.total_trades) + '</td>' +
+              '<td class="num">' + (m.total_trades == null ? "—" : esc(m.total_trades)) + '</td>' +
               '</tr>';
           }).join("");
         }
@@ -1745,11 +2312,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           fillsBody.innerHTML = '<tr><td colspan="7" class="empty">Sin órdenes ejecutadas todavía</td></tr>';
         } else {
           fillsBody.innerHTML = fills.map(f => {
-            const sideCls = f.side === "BUY" ? "pos" : "neg";
+            const sideCls = f.side === "BUY" ? "buy" : "sell";
             return '<tr>' +
               '<td>' + esc(String(f.filled_at).slice(0, 19).replace("T", " ")) + '</td>' +
               '<td><strong>' + esc(f.symbol) + '</strong></td>' +
-              '<td class="' + sideCls + '"><strong>' + esc(f.side) + '</strong></td>' +
+              '<td><span class="sem-badge ' + sideCls + '">' + esc(f.side) + '</span></td>' +
               '<td class="num">' + fmtNum(f.quantity, 4) + '</td>' +
               '<td class="num">' + fmtUsd(f.fill_price) + '</td>' +
               '<td class="num">' + fmtNum(f.slippage_bps, 1) + ' bps</td>' +
@@ -1764,7 +2331,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           newsBody.innerHTML = '<tr><td colspan="5" class="empty">Sin alertas RSS registradas</td></tr>';
         } else {
           newsBody.innerHTML = news.map(n => {
-            const flag = n.red_flag ? '<span class="neg">ROJA</span>' : '<span class="pos">OK</span>';
+            const flag = n.red_flag ? '<span class="sem-badge danger">ROJA</span>' : '<span class="sem-badge ok">OK</span>';
             return '<tr>' +
               '<td>' + esc(String(n.timestamp).slice(0, 19).replace("T", " ")) + '</td>' +
               '<td><strong>' + esc(n.symbol) + '</strong></td>' +
@@ -1940,7 +2507,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
 
-        const w = 780, h = 250, pl = 66, pr = 18, pt = 34, pb = 32;
+        const w = 780, h = 256, pl = 66, pr = 18, pt = 34, pb = 32;
         const pw = w - pl - pr, ph = h - pt - pb;
         const all = [];
         active.forEach(s => s.vals.forEach(v => { if (isFinite(v)) all.push(v); }));
@@ -1950,39 +2517,42 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         let ymax = Math.max.apply(null, all) * 1.04;
         if (ymax <= ymin) ymax = ymin + 1000;
 
-        const out = ['<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        const out = ['<div class="chart-wrap"><svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
         for (let step = 0; step < 5; step++) {
           const frac = step / 4;
           const yv = ymin + (ymax - ymin) * frac;
           const yp = pt + ph - frac * ph;
-          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="#25334f" stroke-dasharray="3,3"/>');
+          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="rgba(255,255,255,0.06)"/>');
           const lbl = ymax < 20000 ? ("$" + Math.round(yv).toLocaleString("en-US")) : ("$" + Math.round(yv / 1000) + "k");
-          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + lbl + '</text>');
+          out.push('<text x="' + (pl - 9) + '" y="' + (yp + 3.5).toFixed(1) + '" text-anchor="end" fill="#7c8596" font-size="10" font-family="monospace">' + lbl + '</text>');
         }
         const n = refDates.length;
         [0, Math.floor(n / 2), n - 1].forEach((idx, k) => {
           const anchor = k === 0 ? "start" : (k === 2 ? "end" : "middle");
           const xp = pl + (pw * idx) / Math.max(1, n - 1);
-          out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 9) + '" text-anchor="' + anchor + '" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(String(refDates[idx]).slice(0, 10)) + '</text>');
+          out.push('<text x="' + xp.toFixed(1) + '" y="' + (h - 9) + '" text-anchor="' + anchor + '" fill="#7c8596" font-size="10" font-family="monospace">' + esc(String(refDates[idx]).slice(0, 10)) + '</text>');
         });
         active.forEach(s => {
           const len = Math.min(n, s.vals.length);
           const pts = polylinePoints(s.vals.slice(0, len), pl, pt, pw, ph, ymin, ymax);
           if (pts) {
             const dAttr = s.dash ? ' stroke-dasharray="' + s.dash + '"' : "";
-            out.push('<polyline fill="none" stroke="' + esc(s.color) + '" stroke-width="2.1"' + dAttr + ' points="' + pts + '"/>');
+            out.push('<polyline fill="none" stroke="' + esc(s.color) + '" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"' + dAttr + ' points="' + pts + '"/>');
           }
         });
-        let lx = pl, ly = 11;
+        out.push('<line class="chart-xhair" x1="' + pl + '" y1="' + pt + '" x2="' + pl + '" y2="' + (pt + ph) + '" stroke="rgba(255,255,255,0.28)" stroke-dasharray="3,3" opacity="0"/>');
+        let lx = pl, ly = 12;
         active.forEach(s => {
-          const itemW = Math.max(92, s.label.length * 6.4 + 26);
+          const itemW = Math.max(94, s.label.length * 6.4 + 26);
           if (lx + itemW > w - pr) { lx = pl; ly += 14; }
-          out.push('<rect x="' + lx + '" y="' + (ly - 4) + '" width="11" height="3" fill="' + esc(s.color) + '"/>');
-          out.push('<text x="' + (lx + 15) + '" y="' + ly + '" fill="#e6edf7" font-size="10">' + esc(s.label) + '</text>');
+          out.push('<rect x="' + lx + '" y="' + (ly - 4) + '" width="11" height="3" rx="1.5" fill="' + esc(s.color) + '"/>');
+          out.push('<text x="' + (lx + 15) + '" y="' + ly + '" fill="#c5cbd6" font-size="10">' + esc(s.label) + '</text>');
           lx += itemW;
         });
-        out.push("</svg>");
+        out.push('<rect class="chart-hit" x="' + pl + '" y="' + pt + '" width="' + pw + '" height="' + ph + '" fill="transparent"/>');
+        out.push('</svg><div class="chart-tip"></div></div>');
         chartEl.innerHTML = out.join("");
+        attachLineTooltip(chartEl, { w: w, pl: pl, pw: pw, dates: refDates, series: active, fmt: fmtUsd });
       }
 
       function renderArenaInspector(arena) {
@@ -2047,11 +2617,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           fillsBody.innerHTML = '<tr><td colspan="6" class="empty">Sin fills recientes para ' + esc(cur.short_name || cur.strategy_id) + '</td></tr>';
         } else {
           fillsBody.innerHTML = fills.map(f => {
-            const sideCls = f.side === "BUY" ? "pos" : "neg";
+            const sideCls = f.side === "BUY" ? "buy" : "sell";
             return '<tr>' +
               '<td>' + esc(String(f.filled_at).slice(0, 16).replace("T", " ")) + '</td>' +
               '<td><strong>' + esc(f.symbol) + '</strong></td>' +
-              '<td class="' + sideCls + '"><strong>' + esc(f.side) + '</strong></td>' +
+              '<td><span class="sem-badge ' + sideCls + '">' + esc(f.side) + '</span></td>' +
               '<td class="num">' + fmtNum(f.quantity, 4) + '</td>' +
               '<td class="num">' + fmtUsd(f.fill_price) + '</td>' +
               '<td class="num">' + fmtUsd(f.fee) + '</td>' +
@@ -2063,26 +2633,34 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       function renderArena(data) {
         const arena = data.arena || {};
         const capStr = fmtCap(arena.initial_capital || (data.account && data.account.initial_capital));
-        const nStrat = Math.max((arena.leaderboard || []).length, 6);
+        const board = arena.leaderboard || [];
+        const nStrat = Math.max(board.length, 6);
         document.getElementById("arena-title").textContent =
           "Quant Arena — " + nStrat + " Estrategias Compitiendo (" + capStr + " c/u · 0% ETFs)";
         document.getElementById("arena-status").textContent = arena.generated_at
           ? ("Backtest Arena: " + String(arena.generated_at).slice(0, 19).replace("T", " "))
           : (arena.arena_exists ? "Paper Arena activo" : "Esperando arena-backtest / arena-run");
 
+        if (!state.arenaActiveSid || !board.some(b => b.strategy_id === state.arenaActiveSid)) {
+          const pref = board.find(b => b.strategy_id === "hybrid_alpha");
+          state.arenaActiveSid = pref ? pref.strategy_id : (board[0] ? board[0].strategy_id : null);
+        }
+
         const lbBody = document.getElementById("tbl-arena-leaderboard");
-        const board = arena.leaderboard || [];
         if (!board.length) {
-          lbBody.innerHTML = '<tr><td colspan="11" class="empty">Ejecuta arena-backtest o arena-run para poblar el leaderboard</td></tr>';
+          lbBody.innerHTML = '<tr><td colspan="12" class="empty">Ejecuta arena-backtest o arena-run para poblar el leaderboard</td></tr>';
         } else {
-          lbBody.innerHTML = board.map(row => {
+          lbBody.innerHTML = board.map((row, idx) => {
             const retCls = clsSign(row.paper_return_pct);
             const cagrCls = clsSign(row.cagr);
             const r22Cls = clsSign(row.ret_2022);
             const r24Cls = clsSign(row.ret_2024);
+            const isAct = row.strategy_id === state.arenaActiveSid;
+            const rankCls = idx === 0 ? "rank-tag top" : "rank-tag";
             const badgeHtml = row.badge ? (' <span class="arena-badge">' + esc(row.badge) + '</span>') : "";
-            return '<tr>' +
-              '<td><span class="arena-name"><span class="arena-dot" style="background:' + esc(row.color || "#38bdf8") + '"></span><strong>' +
+            return '<tr class="row-click' + (isAct ? " row-active" : "") + '" data-arena-row="' + esc(row.strategy_id) + '">' +
+              '<td><span class="' + rankCls + '">#' + (idx + 1) + '</span></td>' +
+              '<td><span class="arena-name"><span class="arena-dot" style="background:' + esc(row.color || "#2dd4bf") + '"></span><strong>' +
               esc(row.name || row.strategy_id) + '</strong>' + badgeHtml + '</span></td>' +
               '<td class="num">' + fmtUsd(row.equity) + '</td>' +
               '<td class="num ' + retCls + '">' + fmtPct(row.paper_return_pct, 2) + '</td>' +
@@ -2096,6 +2674,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
               '<td class="num">' + (row.total_trades != null ? esc(row.total_trades) : "—") + '</td>' +
               '</tr>';
           }).join("");
+
+          lbBody.querySelectorAll("tr[data-arena-row]").forEach(tr => {
+            tr.addEventListener("click", function () {
+              state.arenaActiveSid = this.getAttribute("data-arena-row");
+              renderArena(data);
+            });
+          });
         }
 
         renderArenaChart(arena);
@@ -2116,11 +2701,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const r = String(regime || "N/D");
         let cls = "policy";
         if (r === "EXPANSION_RISK_ON") cls = "open";
-        else if (r === "CRISIS_RISK_OFF" || r === "RATE_SHOCK" || r === "LATE_CYCLE_CAUTION") cls = "closed";
-        const style = r === "CRISIS_RISK_OFF"
-          ? ' style="border-color:rgba(239,68,68,0.55);color:#fca5a5;background:rgba(239,68,68,0.14)"'
-          : "";
-        return '<span class="pill ' + cls + '"' + style + '><span class="dot"></span>' + esc(r) + '</span>';
+        else if (r === "CRISIS_RISK_OFF") cls = "danger";
+        else if (r === "RATE_SHOCK" || r === "LATE_CYCLE_CAUTION") cls = "closed";
+        return '<span class="pill ' + cls + '"><span class="dot"></span>' + esc(r) + '</span>';
       }
 
       function renderGexSvg(snap) {
@@ -2173,12 +2756,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const yZero = yPx(0);
 
         const out = ['<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:' + h + 'px;display:block">'];
+        out.push('<defs><linearGradient id="grad-gex-call" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399" stop-opacity="0.95"/><stop offset="100%" stop-color="#34d399" stop-opacity="0.45"/></linearGradient><linearGradient id="grad-gex-put" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f87171" stop-opacity="0.45"/><stop offset="100%" stop-color="#f87171" stop-opacity="0.95"/></linearGradient></defs>');
         [-1, -0.5, 0, 0.5, 1].forEach(frac => {
           const yv = yAbsMax * frac;
           const yp = yPx(yv);
-          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="' + (frac === 0 ? "#64748b" : "#25334f") + '"' + (frac === 0 ? ' stroke-width="1.2"' : ' stroke-dasharray="3,3"') + '/>');
+          out.push('<line x1="' + pl + '" y1="' + yp.toFixed(1) + '" x2="' + (w - pr) + '" y2="' + yp.toFixed(1) + '" stroke="' + (frac === 0 ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.06)") + '"' + (frac === 0 ? ' stroke-width="1.2"' : '') + '/>');
           const lbl = frac === 0 ? "$0" : fmtCompactUsd(yv);
-          out.push('<text x="' + (pl - 8) + '" y="' + (yp + 4).toFixed(1) + '" text-anchor="end" fill="#8fa3c4" font-size="10" font-family="monospace">' + esc(lbl) + '</text>');
+          out.push('<text x="' + (pl - 9) + '" y="' + (yp + 3.5).toFixed(1) + '" text-anchor="end" fill="#7c8596" font-size="10" font-family="monospace">' + esc(lbl) + '</text>');
         });
 
         const labelStep = Math.max(1, Math.ceil(strikes.length / 9));
@@ -2189,34 +2773,38 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           const putG = -Math.abs(Number(b.put_gex_usd || 0));
           if (callG > 0) {
             const topY = yPx(callG);
-            out.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, yZero - topY).toFixed(1) + '" rx="2" fill="#22c55e" fill-opacity="0.82"/>');
+            out.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, yZero - topY).toFixed(1) + '" rx="2.5" fill="url(#grad-gex-call)"><title>Strike $' + k.toFixed(0) + ' · Call GEX: ' + esc(fmtCompactUsd(callG)) + '</title></rect>');
           }
           if (putG < 0) {
             const botY = yPx(putG);
-            out.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + yZero.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, botY - yZero).toFixed(1) + '" rx="2" fill="#ef4444" fill-opacity="0.82"/>');
+            out.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + yZero.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, botY - yZero).toFixed(1) + '" rx="2.5" fill="url(#grad-gex-put)"><title>Strike $' + k.toFixed(0) + ' · Put GEX: ' + esc(fmtCompactUsd(putG)) + '</title></rect>');
           }
           if (idx % labelStep === 0 || idx === strikes.length - 1) {
-            out.push('<text x="' + cx.toFixed(1) + '" y="' + (h - 10) + '" text-anchor="middle" fill="#8fa3c4" font-size="10" font-family="monospace">$' + k.toFixed(0) + '</text>');
+            out.push('<text x="' + cx.toFixed(1) + '" y="' + (h - 10) + '" text-anchor="middle" fill="#7c8596" font-size="10" font-family="monospace">$' + k.toFixed(0) + '</text>');
           }
         });
 
         const markers = [
-          { val: spot, lbl: "Spot $" + spot.toFixed(1), col: "#38bdf8", dash: "", yOff: 12 },
-          { val: gamma.call_wall, lbl: "CW $" + Number(gamma.call_wall || 0).toFixed(1), col: "#22c55e", dash: "4,3", yOff: 24 },
-          { val: gamma.put_wall, lbl: "PW $" + Number(gamma.put_wall || 0).toFixed(1), col: "#ef4444", dash: "4,3", yOff: 24 },
-          { val: gamma.gamma_flip, lbl: "Flip $" + Number(gamma.gamma_flip || 0).toFixed(1), col: "#f59e0b", dash: "2,2", yOff: 36 }
+          { val: spot, lbl: "Spot $" + spot.toFixed(1), col: "#2dd4bf", bg: "rgba(45,212,191,0.16)", dash: "", yOff: 15 },
+          { val: gamma.call_wall, lbl: "CW $" + Number(gamma.call_wall || 0).toFixed(1), col: "#34d399", bg: "rgba(52,211,153,0.15)", dash: "4,3", yOff: 28 },
+          { val: gamma.put_wall, lbl: "PW $" + Number(gamma.put_wall || 0).toFixed(1), col: "#f87171", bg: "rgba(248,113,113,0.15)", dash: "4,3", yOff: 28 },
+          { val: gamma.gamma_flip, lbl: "Flip $" + Number(gamma.gamma_flip || 0).toFixed(1), col: "#fbbf24", bg: "rgba(251,191,36,0.16)", dash: "2,2", yOff: 41 }
         ];
         markers.forEach(m => {
           if (m.val == null || !isFinite(Number(m.val)) || Number(m.val) <= 0) return;
           const mx = xPx(Number(m.val));
           const dAttr = m.dash ? ' stroke-dasharray="' + m.dash + '"' : "";
-          out.push('<line x1="' + mx.toFixed(1) + '" y1="' + pt + '" x2="' + mx.toFixed(1) + '" y2="' + (pt + ph) + '" stroke="' + m.col + '" stroke-width="1.8"' + dAttr + '/>');
-          const anchor = mx > w - pr - 70 ? "end" : (mx < pl + 55 ? "start" : "middle");
-          out.push('<text x="' + mx.toFixed(1) + '" y="' + m.yOff + '" text-anchor="' + anchor + '" fill="' + m.col + '" font-size="9.5" font-weight="700" font-family="monospace">' + esc(m.lbl) + '</text>');
+          out.push('<line x1="' + mx.toFixed(1) + '" y1="' + pt + '" x2="' + mx.toFixed(1) + '" y2="' + (pt + ph) + '" stroke="' + m.col + '" stroke-width="1.6"' + dAttr + '/>');
+          const pillW = Math.max(54, m.lbl.length * 5.8 + 10);
+          let rx = mx - pillW / 2;
+          if (rx + pillW > w - pr) rx = w - pr - pillW;
+          if (rx < pl) rx = pl;
+          out.push('<rect x="' + rx.toFixed(1) + '" y="' + (m.yOff - 9).toFixed(1) + '" width="' + pillW.toFixed(1) + '" height="13" rx="4" fill="' + m.bg + '" stroke="' + m.col + '" stroke-opacity="0.5"/>');
+          out.push('<text x="' + (rx + pillW / 2).toFixed(1) + '" y="' + (m.yOff + 0.5).toFixed(1) + '" text-anchor="middle" fill="' + m.col + '" font-size="8.8" font-weight="700" font-family="monospace">' + esc(m.lbl) + '</text>');
         });
 
-        out.push('<rect x="' + pl + '" y="4" width="10" height="8" rx="1" fill="#22c55e"/><text x="' + (pl + 14) + '" y="12" fill="#e6edf7" font-size="10">Call GEX (+)</text>');
-        out.push('<rect x="' + (pl + 98) + '" y="4" width="10" height="8" rx="1" fill="#ef4444"/><text x="' + (pl + 112) + '" y="12" fill="#e6edf7" font-size="10">Put GEX (-)</text>');
+        out.push('<rect x="' + pl + '" y="4" width="10" height="8" rx="2" fill="#34d399"/><text x="' + (pl + 14) + '" y="11.5" fill="#c5cbd6" font-size="10">Call GEX (+)</text>');
+        out.push('<rect x="' + (pl + 98) + '" y="4" width="10" height="8" rx="2" fill="#f87171"/><text x="' + (pl + 112) + '" y="11.5" fill="#c5cbd6" font-size="10">Put GEX (-)</text>');
         out.push('</svg>');
         return out.join("");
       }
@@ -2362,11 +2950,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
             const st = snap.structure || {};
             const activeCls = sym === state.intelSymbol ? " intel-row-active" : "";
             const gTxt = g.source === "unavailable" ? "N/D" : (g.gamma_regime === "NEGATIVE_GAMMA" ? "NEGATIVE" : "POSITIVE");
-            const gCls = g.source === "unavailable" ? "" : (g.gamma_regime === "NEGATIVE_GAMMA" ? "neg" : "pos");
+            const gBadgeCls = g.source === "unavailable" ? "" : (g.gamma_regime === "NEGATIVE_GAMMA" ? "neg" : "pos");
             return '<tr class="intel-row-click' + activeCls + '" data-intel-sym="' + esc(sym) + '">' +
               '<td><strong>' + esc(sym) + '</strong></td>' +
               '<td><span class="arena-badge">' + esc(snap.combined_signal || st.structure_signal || "NEUTRAL") + '</span></td>' +
-              '<td class="' + gCls + '">' + esc(gTxt) + '</td>' +
+              '<td><span class="sem-badge ' + gBadgeCls + '">' + esc(gTxt) + '</span></td>' +
               '<td class="num">' + (g.call_wall != null ? fmtUsd(g.call_wall) : "N/D") + '</td>' +
               '<td class="num">' + (g.put_wall != null ? fmtUsd(g.put_wall) : "N/D") + '</td>' +
               '<td class="num">' + fmtUsd(st.vpoc) + '</td>' +
@@ -2413,11 +3001,26 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         }
 
         const ips = sys.host_ips || [];
-        document.getElementById("ip-badges").innerHTML = ips.map(ip => '<span class="pill">' + esc(ip) + ':8501</span>').join("");
+        document.getElementById("ip-badges").innerHTML = ips.map(ip => '<span class="pill ip">' + esc(ip) + ':8501</span>').join("");
 
         document.getElementById("hw-cpu").textContent = sys.cpu_model || "—";
-        document.getElementById("hw-temp").textContent = sys.temp_max_c != null ? (sys.temp_max_c + " °C") : "N/D";
+        const tempEl = document.getElementById("hw-temp");
+        if (sys.temp_max_c != null && isFinite(Number(sys.temp_max_c))) {
+          const tc = Number(sys.temp_max_c);
+          tempEl.textContent = tc + " °C";
+          tempEl.style.color = tc >= 85 ? "var(--red)" : (tc >= 72 ? "var(--amber)" : "var(--green)");
+        } else {
+          tempEl.textContent = "N/D";
+          tempEl.style.color = "";
+        }
         document.getElementById("hw-sys-ram").textContent = fmtNum(sys.ram_used_mb, 0) + " / " + fmtNum(sys.ram_total_mb, 0) + " MB";
+        const ramBar = document.getElementById("hw-ram-bar");
+        if (ramBar) {
+          const rTot = Number(sys.ram_total_mb || 0);
+          const rUsed = Number(sys.ram_used_mb || 0);
+          const rPct = rTot > 0 ? Math.max(0, Math.min(100, (rUsed / rTot) * 100)) : 0;
+          ramBar.style.width = rPct.toFixed(1) + "%";
+        }
         document.getElementById("hw-proc-ram").textContent = fmtNum(sys.process_ram_mb, 1) + " MB";
         document.getElementById("hw-load").textContent = fmtNum(sys.load_1m, 2);
         document.getElementById("hw-uptime").textContent = fmtUptime(sys.uptime_seconds);
@@ -2428,14 +3031,19 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
         const retEl = document.getElementById("kpi-return");
         retEl.textContent = fmtPct(acct.paper_return_pct, 2);
-        retEl.className = "kpi-val " + clsSign(acct.paper_return_pct);
-        document.getElementById("kpi-init-cap").textContent = "Capital base " + fmtUsd(acct.initial_capital);
+        retEl.className = "hero-ret-pill " + clsSign(acct.paper_return_pct);
+        document.getElementById("kpi-init-cap").textContent = "Base " + fmtUsd(acct.initial_capital);
 
         document.getElementById("kpi-cash").textContent = fmtUsd(acct.cash);
-        document.getElementById("kpi-last-reb").textContent = "Últ. rebalanceo: " + (acct.last_rebalance_date || "—");
+        document.getElementById("kpi-last-reb").textContent = "Últ. reb. " + (acct.last_rebalance_date || "—");
 
         document.getElementById("kpi-exposure").textContent = fmtPct(acct.gross_exposure, 1);
-        document.getElementById("kpi-pos-val").textContent = "Invertido " + fmtUsd(acct.positions_value);
+        document.getElementById("kpi-pos-val").textContent = fmtUsd(acct.positions_value);
+        const allocBar = document.getElementById("alloc-bar-invested");
+        if (allocBar) {
+          const expPct = Math.max(0, Math.min(100, Number(acct.gross_exposure || 0) * 100));
+          allocBar.style.width = expPct.toFixed(1) + "%";
+        }
 
         const ddEl = document.getElementById("kpi-dd");
         ddEl.textContent = fmtPct(acct.drawdown_pct, 2);
@@ -2483,7 +3091,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("btn-refresh").addEventListener("click", fetchOverview);
       document.getElementById("btn-toggle").addEventListener("click", function () {
         state.paused = !state.paused;
-        this.textContent = state.paused ? "Reanudar auto-refresh" : "Pausar auto-refresh (15s)";
+        this.textContent = state.paused ? "Reanudar" : "Pausar (15s)";
         this.classList.toggle("active", state.paused);
       });
       document.getElementById("tab-bt").addEventListener("click", function () {
@@ -2502,6 +3110,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         state.intelSymbol = this.value || null;
         if (state.payload) renderIntel(state.payload);
       });
+
+      const learnLink = document.getElementById("link-learn");
+      if (learnLink && tokenParam) {
+        learnLink.href = withToken("/learn");
+      }
 
       fetchOverview();
       state.timerId = setInterval(function () {
@@ -2616,6 +3229,24 @@ class _QuantBotRequestHandler(BaseHTTPRequestHandler):
                 "text/html; charset=utf-8",
                 _DASHBOARD_HTML.encode("utf-8"),
                 extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if parsed.path in ("/learn", "/learn/"):
+            payload = _build_learn_response_payload(self.server.config)
+            rendered = render_learn_html(payload)
+            self._send_bytes(
+                HTTPStatus.OK,
+                "text/html; charset=utf-8",
+                rendered.encode("utf-8"),
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if parsed.path == "/api/learn":
+            self._send_json(
+                HTTPStatus.OK,
+                _build_learn_response_payload(self.server.config),
             )
             return
 

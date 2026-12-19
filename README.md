@@ -127,7 +127,8 @@ quantbot check-news --symbols AAPL NVDA MSFT
 
 ### Panel Web en red local
 Al ejecutar `quantbot web --host 0.0.0.0 --port 8501` (o `./scripts/start_panel.sh --bg`), el panel queda escuchando en todas las interfaces (`http://127.0.0.1:8501` o `http://<IP_DE_TU_MAQUINA>:8501`):
-- Solo expone endpoints `GET` de **solo lectura** (`/`, `/api/health`, `/api/overview`, `/api/arena`, `/api/intel`) abriendo SQLite con `?mode=ro`.
+- Solo expone endpoints `GET` de **solo lectura** (`/`, `/learn`, `/api/health`, `/api/overview`, `/api/arena`, `/api/intel`, `/api/learn`) abriendo SQLite con `?mode=ro`.
+- **Laboratorio Quant:** abre `http://<IP_DE_TU_MAQUINA>:8501/learn` (y `/api/learn`, con el mismo token si `QUANTBOT_WEB_TOKEN` está definido). El catálogo versionado de lecciones, métricas, señales y ejemplos canónicos se mantiene en [`src/quantbot/learn_catalog.py`](src/quantbot/learn_catalog.py).
 - Para proteger acceso en LAN compartida:
   ```bash
   QUANTBOT_WEB_TOKEN="mi_clave_segura" quantbot web --host 0.0.0.0 --port 8501
