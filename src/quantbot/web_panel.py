@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlparse
 
 from quantbot.broker import get_process_ram_mb
 from quantbot.calendar_us import is_market_open, ny_now
+from quantbot.calls_engine import build_plain_calls_payload, render_calls_html
 from quantbot.config import TARGET_HURDLE_CAGR, UNIVERSE_STOCKS, StrategyConfig
 from quantbot.learn_catalog import build_learn_payload, render_learn_html
 
@@ -870,6 +871,19 @@ def _build_learn_response_payload(config: StrategyConfig) -> dict[str, Any]:
     )
 
 
+def _build_calls_response_payload(config: StrategyConfig) -> dict[str, Any]:
+    """Build read-only /api/calls plain-Spanish payload from local artifacts and cache."""
+    intel_data = _read_quant_intel(config)
+    arena_data = _read_arena_data(config)
+    paper_data = _read_paper_db(config.paper_db_path, config)
+    return build_plain_calls_payload(
+        config,
+        intel_data=intel_data,
+        arena_data=arena_data,
+        paper_data=paper_data,
+    )
+
+
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -1556,6 +1570,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <a href="#backtest-section">Backtest</a>
       </nav>
       <div class="controls">
+        <a id="link-calls" class="nav-link" href="/calls">Calls</a>
         <a id="link-learn" class="nav-link" href="/learn">Laboratorio Quant</a>
         <button id="btn-toggle" type="button">Pausar (15s)</button>
         <button id="btn-refresh" type="button">
@@ -3111,6 +3126,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         if (state.payload) renderIntel(state.payload);
       });
 
+      const callsLink = document.getElementById("link-calls");
+      if (callsLink && tokenParam) {
+        callsLink.href = withToken("/calls");
+      }
       const learnLink = document.getElementById("link-learn");
       if (learnLink && tokenParam) {
         learnLink.href = withToken("/learn");
@@ -3229,6 +3248,24 @@ class _QuantBotRequestHandler(BaseHTTPRequestHandler):
                 "text/html; charset=utf-8",
                 _DASHBOARD_HTML.encode("utf-8"),
                 extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if parsed.path in ("/calls", "/calls/"):
+            payload = _build_calls_response_payload(self.server.config)
+            rendered = render_calls_html(payload)
+            self._send_bytes(
+                HTTPStatus.OK,
+                "text/html; charset=utf-8",
+                rendered.encode("utf-8"),
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if parsed.path == "/api/calls":
+            self._send_json(
+                HTTPStatus.OK,
+                _build_calls_response_payload(self.server.config),
             )
             return
 

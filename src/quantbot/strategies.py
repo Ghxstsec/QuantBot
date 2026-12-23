@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from quantbot.calls_engine import compute_commodity_sector_tilts
 from quantbot.config import StrategyConfig, assert_tradable_equity
 from quantbot.macro import MacroSnapshot, evaluate_macro_regime
 from quantbot.microstructure import (
@@ -1030,6 +1031,12 @@ class MacroOrderflowGammaStrategy:
 
         if macro_budget_override is not None:
             risk_budget_mult = float(macro_budget_override)
+
+        if macro_panel:
+            commodity_tilts = compute_commodity_sector_tilts(macro_panel, as_of_date)
+            for sec, delta in commodity_tilts.items():
+                merged = float(sector_tilts.get(sec, 0.0)) + float(delta)
+                sector_tilts[sec] = float(np.clip(merged, -0.25, 0.25))
 
         as_of_ts = pd.Timestamp(as_of_date)
         intra_map = intraday_5m or {}

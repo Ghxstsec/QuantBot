@@ -1630,6 +1630,7 @@ def render_learn_html(payload: dict[str, Any]) -> str:
       </div>
       <div class="nav-row">
         <a id="link-panel" class="nav-btn" href="/">← Panel en Vivo</a>
+        <a id="link-calls" class="nav-btn" href="/calls">Calls</a>
         <a id="link-api" class="nav-btn" href="/api/learn">JSON /api/learn</a>
       </div>
     </div>
@@ -1728,8 +1729,10 @@ def render_learn_html(payload: dict[str, Any]) -> str:
       if (tokenParam) {{
         const enc = encodeURIComponent(tokenParam);
         const lp = document.getElementById("link-panel");
+        const lc = document.getElementById("link-calls");
         const la = document.getElementById("link-api");
         if (lp) lp.href = "/?token=" + enc;
+        if (lc) lc.href = "/calls?token=" + enc;
         if (la) la.href = "/api/learn?token=" + enc;
       }}
       const buttons = document.querySelectorAll("button.tab-btn");
